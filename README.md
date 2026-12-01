@@ -84,6 +84,8 @@ Sync asset data directly from [ScopeSentry](https://github.com/Autumn-27/ScopeSe
 
 > Requires a **PostgreSQL** database; exploration requires an **LLM** (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, which can also be configured in the UI).
 
+> **Running it on macOS or Windows?** See **[RUNNING.md](RUNNING.md)** for a step-by-step quickstart for both (Docker, the `artex.sh` / `artex-kali.ps1` helpers, and the Claude subscription login).
+
 ### Option 1: one-click install script (recommended)
 
 ```bash
