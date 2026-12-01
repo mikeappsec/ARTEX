@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
@@ -248,6 +249,12 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// interactive_shell is on, so Bash points at shell_open for interactive programs
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\nPrograms that need [interactive input] (msfconsole / interactive ssh login / REPLs like mysql, psql, python / password or yes/no prompts / nc reverse shells) must not use Bash (it has no stdin and would hang); open an interactive session with shell_open instead (and shell_close when done). One-shot, non-interactive commands still use Bash."
+	// Windows shell notes. The vendored norma (third_party/norma, "ARTEX patch")
+	// runs the Bash tool in Git Bash on Windows when it is installed, and falls
+	// back to Windows PowerShell 5.1 otherwise; tool.ShellKind() reports which.
+	// Either way the model is told the truth about the host shell.
+	const bashWindowsGitBashNote = "\n\nHost shell: on this Windows host this tool runs Git Bash (bash from Git for Windows, via `bash -c`). Standard bash syntax and the bundled utilities (curl, grep, sed, awk, head, ...) work. Windows drives appear as /c/, /d/ (D:\\x is /d/x), and native Windows programs (*.exe) can be called directly."
+	const bashWindowsShellNote = "\n\nIMPORTANT - host shell: on this Windows host this tool runs Windows PowerShell 5.1 (powershell -NoProfile -NonInteractive -Command), NOT bash. Write PowerShell: separate commands with `;` (5.1 has no `&&` or `||`; use `if ($?) { ... }`), discard output with `$null` / `| Out-Null` (there is no /dev/null), use `Select-Object -First N` / `Select-String` instead of head / grep, call `curl.exe` for real curl (plain `curl` is an alias of Invoke-WebRequest), and use Windows paths such as D:\\path (not /d/path)."
 	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
 		rows, err := pg.ListTools()
 		if err != nil {
@@ -329,6 +336,18 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 						out[i] = agent.DecorateTool(t, t.Description()+bashInteractiveShellNote, t.InputSchema())
 						break
 					}
+				}
+			}
+		}
+		if runtime.GOOS == "windows" {
+			note := bashWindowsGitBashNote
+			if actool.ShellKind() == "powershell" {
+				note = bashWindowsShellNote
+			}
+			for i, t := range out {
+				if t.Name() == "Bash" {
+					out[i] = agent.DecorateTool(t, t.Description()+note, t.InputSchema())
+					break
 				}
 			}
 		}

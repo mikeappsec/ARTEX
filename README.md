@@ -115,12 +115,56 @@ docker compose up -d --build  # builds artex from this checkout + starts postgre
 > The image is built locally. There is no published image to pull: the previous
 > default pointed at a third-party namespace that no longer hosts this project.
 
-The image already includes common tools (ripgrep/curl/vim/npm/nmap…); `./skills` and `./data` are persisted via bind mounts.
+On Windows, `./artex-kali.ps1` wraps these compose commands for day-to-day use:
+`start` (`-Build` to force a rebuild), `stop`, `restart`, `down`, `status`,
+`logs`, `shell`, `probe` (test the Claude subscription in-container). It also
+ensures the at-rest keys are in `./keys` and refuses to start while the legacy
+native Postgres (`artex-pg`) is running (both share the `artex_pgdata` volume).
+
+The runtime image is **Kali Linux-based**: the agents' execution layer (the `Bash` tool, interactive PTY sessions, PoC runners) runs inside this container, so it has the Kali toolset — the pinned recon binaries (nuclei/httpx/subfinder/katana/ffuf/dalfox/sqlmap/bbot) plus apt packages (metasploit-framework/nmap/nikto/wpscan/hydra/gobuster/whatweb…). `./skills` and `./data` are persisted via bind mounts.
 
 For remote MCP, you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
 Legacy SSE servers usually establish the event stream with `GET /sse`, then receive JSON-RPC requests via the
 `/message?sessionId=...` returned by the server; when configuring, set the URL to `/sse` and the request header as
 `Authorization=Bearer <token>`.
+
+#### Using the Claude subscription (claude-cli) inside the container
+
+The `claude-cli` LLM provider drives a Claude **Pro/Max subscription** instead of a
+metered API key, by shelling out to the Claude Code CLI (baked into the image) which
+authenticates with the subscription's OAuth token. To use it containerized:
+
+1. In `.env`, leave `ANTHROPIC_API_KEY` **empty** (an API key would bill per-token),
+   and set `CLAUDE_CREDS_DIR` to the host directory holding your Claude Code
+   credentials — the `~/.claude` the `claude` CLI writes to (Windows/Docker Desktop:
+   `C:/Users/<you>/.claude`). It is bind-mounted read-write to `/root/.claude`.
+2. Start the stack, then verify the subscription resolves inside the container:
+   ```bash
+   docker compose exec artex claude -p 'say ok'
+   ```
+   If it returns a completion, you're set. If it reports an auth error (e.g. the host
+   token did not port), authenticate once inside the container — it writes back to the
+   mounted dir and persists:
+   ```bash
+   docker compose exec -it artex claude   # complete the login, then Ctrl-C
+   ```
+3. Select the `claude-cli` LLM profile in the UI (System → LLM) if it isn't already.
+
+> **Security note:** the agents' `Bash` runs as root in this container, so any command
+> the agent runs can read the mounted subscription token at `/root/.claude`. This is
+> acceptable for a local, single-operator box; do not mount real subscription
+> credentials into a container that runs untrusted multi-tenant workloads.
+
+#### Reusing an existing Postgres volume (migrating from the native Windows run)
+
+If you previously ran ARTEX natively (the legacy `artex-stack.ps1`), its graph lives in
+a standalone Postgres volume named `artex_pgdata`. `docker-compose.yml` reuses that
+volume as `external` so your tasks, LLM profiles, custom tools/PoCs and credentials
+carry over — set `POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB` in `.env` to the
+**same values** the volume was created with (the native stack used `artex`/`artex`).
+Stop the native stack first (`./artex-stack.ps1 stop`) so it releases the volume, then
+`docker compose up -d`. To start fresh instead, remove the `external`/`name` lines from
+the `pgdata` volume in `docker-compose.yml` (compose then creates its own volume).
 
 ### Option 3: download prebuilt binaries (Releases)
 

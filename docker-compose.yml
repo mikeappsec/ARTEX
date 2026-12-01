@@ -35,6 +35,9 @@ services:
       ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
       ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
       ARTEX_JWT_KEY_DIR: /app/keys
+      # Home for the containerized `claude` CLI (claude-cli subscription provider):
+      # it reads the OAuth token from $HOME/.claude, bind-mounted below.
+      HOME: /root
       # Optional: key for secrets at rest; empty = keys/secret.key (generated at first start).
       ARTEX_SECRET_KEY: ${ARTEX_SECRET_KEY:-}
       ARTEX_TRUSTED_PROXIES: ${ARTEX_TRUSTED_PROXIES:-}
@@ -50,6 +53,10 @@ services:
       ARTEX_TASK_BUDGET_TURNS: ${ARTEX_TASK_BUDGET_TURNS:-}
       ARTEX_INTENT_BUDGET_TOKENS: ${ARTEX_INTENT_BUDGET_TOKENS:-}
       ARTEX_INTENT_BUDGET_TURNS: ${ARTEX_INTENT_BUDGET_TURNS:-}
+      # claude-cli backend: session working dirs + saved session state. Kept under
+      # data/ so live Claude Code sessions (and their prompt cache) survive a
+      # container rebuild, not just a restart.
+      ARTEX_CLAUDE_SESSIONS_DIR: ${ARTEX_CLAUDE_SESSIONS_DIR:-/app/data/claude-sessions}
     ports:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
       - "127.0.0.1:8788:8788"
@@ -63,7 +70,19 @@ services:
       # Mount skills/ from the project root into the container (overriding the image's built-in /app/skills);
       # skill changes require no image rebuild — the container reads the host copy.
       - ./skills:/app/skills
+      # Claude subscription OAuth credentials for the claude-cli LLM provider.
+      # Read-write so the CLI can refresh its token. CLAUDE_CREDS_DIR points at the
+      # host's Claude Code config dir (Windows: C:/Users/<you>/.claude). SECURITY:
+      # the agents' Bash runs as root in this container and can therefore read this
+      # token — acceptable for a local single-operator box; see README.
+      - ${CLAUDE_CREDS_DIR:-~/.claude}:/root/.claude
     restart: unless-stopped
 
 volumes:
+  # Reuse the Postgres volume the native stack (artex-stack.ps1) created, so the
+  # existing graph — tasks, LLM profiles, custom tools/PoCs, task credentials —
+  # carries over instead of booting an empty database. Created by `docker run -v
+  # artex_pgdata:...`; the compose creds in .env must match (artex/artex).
   pgdata:
+    external: true
+    name: artex_pgdata

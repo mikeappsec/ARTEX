@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"strings"
 )
 
 // Tool is one row of the built-in tool catalog. key + handler live in code; this
@@ -20,9 +21,18 @@ type Tool struct {
 	Exec        json.RawMessage `json:"exec"`     // custom tool execution spec (kind!=builtin)
 	Deferred    bool            `json:"deferred"` // deferred schema (via SearchExtraTools/ExecuteExtraTool)
 	Calls       int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
+
+	// PoC library metadata (custom tools only): when IsPoc, this tool is a shared
+	// CVE PoC / exploit script in the cross-task library, reachable by the
+	// find_poc/get_poc/run_poc tools. CVE/Product/Tags/Refs are search + display.
+	IsPoc   bool     `json:"is_poc"`
+	CVE     string   `json:"cve"`
+	Product string   `json:"product"`
+	Tags    []string `json:"tags"`
+	Refs    []string `json:"refs"`
 }
 
-const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred`
+const toolCols = `key, system, description, schema, agents, enabled, kind, exec, deferred, is_poc, cve, product, tags, refs`
 
 // SeedTool inserts a built-in tool's code-defined defaults ONCE. ON CONFLICT DO
 // NOTHING: an existing row (possibly edited in the UI) is never overwritten on
@@ -106,8 +116,9 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 
 func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	var t Tool
-	var agents []byte
-	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred); err != nil {
+	var agents, tags, refs []byte
+	if err := rows.Scan(&t.Key, &t.System, &t.Description, &t.Schema, &agents, &t.Enabled, &t.Kind, &t.Exec, &t.Deferred,
+		&t.IsPoc, &t.CVE, &t.Product, &tags, &refs); err != nil {
 		return nil, err
 	}
 	if !t.System { // a custom tool's exec is sealed at rest
@@ -122,6 +133,18 @@ func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 	}
 	if t.Agents == nil {
 		t.Agents = []string{}
+	}
+	if len(tags) > 0 {
+		_ = json.Unmarshal(tags, &t.Tags)
+	}
+	if t.Tags == nil {
+		t.Tags = []string{}
+	}
+	if len(refs) > 0 {
+		_ = json.Unmarshal(refs, &t.Refs)
+	}
+	if t.Refs == nil {
+		t.Refs = []string{}
 	}
 	return &t, nil
 }
@@ -169,11 +192,24 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
+	tags, refs := jsonArray(t.Tags), jsonArray(t.Refs)
 	_, err = d.Exec(`
-INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
-VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
-		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred, is_poc, cve, product, tags, refs)
+VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred, t.IsPoc, t.CVE, t.Product, tags, refs)
 	return err
+}
+
+// jsonArray marshals a string slice to a JSONB array literal, never NULL.
+func jsonArray(v []string) json.RawMessage {
+	if len(v) == 0 {
+		return json.RawMessage("[]")
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage("[]")
+	}
+	return b
 }
 
 // UpdateCustomTool updates a custom tool's editable fields (kind/exec/deferred +
@@ -191,11 +227,52 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
+	tags, refs := jsonArray(t.Tags), jsonArray(t.Refs)
 	_, err = d.Exec(`
-UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8
+UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8,
+       is_poc=$9, cve=$10, product=$11, tags=$12, refs=$13
 WHERE key=$1 AND system=false`,
-		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred, t.IsPoc, t.CVE, t.Product, tags, refs)
 	return err
+}
+
+// ListPoCs returns the enabled PoC-library tools (custom, is_poc=true). A non-empty
+// query filters by a case-insensitive match on key, CVE, product, description, or
+// any tag — so a worker can ask "log4j" or "CVE-2021-44228" and get the matches.
+func (d *DB) ListPoCs(query string) ([]*Tool, error) {
+	q := strings.TrimSpace(strings.ToLower(query))
+	rows, err := d.Query(`SELECT `+toolCols+`
+		FROM tools
+		WHERE system=false AND is_poc AND enabled
+		  AND ($1='' OR lower(key) LIKE '%'||$1||'%' OR lower(cve) LIKE '%'||$1||'%'
+		       OR lower(product) LIKE '%'||$1||'%' OR lower(description) LIKE '%'||$1||'%'
+		       OR lower(tags::text) LIKE '%'||$1||'%')
+		ORDER BY key`, q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Tool
+	for rows.Next() {
+		t, err := scanTool(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// GetPoC fetches one enabled PoC-library tool by key (nil if absent or not a PoC).
+func (d *DB) GetPoC(key string) (*Tool, error) {
+	t, err := d.GetTool(key)
+	if err != nil || t == nil {
+		return nil, err
+	}
+	if t.System || !t.IsPoc || !t.Enabled {
+		return nil, nil
+	}
+	return t, nil
 }
 
 // sealToolExec encrypts a custom tool's exec spec for storage; empty means {}.

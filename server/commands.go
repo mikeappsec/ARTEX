@@ -118,6 +118,33 @@ func (s *Server) pgUsageStats(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"by_profile": byProfile, "daily": daily})
 }
 
+// pgUsageBreakdown slices token spend by agent lane and call mode (fresh /
+// resume / stateless), optionally for one task, plus per-intent spend when a
+// task is given. It is the measuring stick for prompt-cache work: stateless
+// rows are full-transcript replays, fresh rows are cold starts.
+func (s *Server) pgUsageBreakdown(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	task := strings.TrimSpace(q.Get("task"))
+	pg := s.m.PG()
+	if pg == nil {
+		writeJSON(w, 200, map[string]any{"by_lane": []db.UsageBucket{}, "by_intent": []db.UsageBucket{}})
+		return
+	}
+	byLane, err := pg.UsageBreakdown(task, atoiDefault(q.Get("days"), 7))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	byIntent := []db.UsageBucket{}
+	if task != "" {
+		if byIntent, err = pg.UsageByIntent(task, atoiDefault(q.Get("limit"), 50)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	writeJSON(w, 200, map[string]any{"by_lane": byLane, "by_intent": byIntent})
+}
+
 // pgLLMTasks returns distinct recorded tasks with counts, for the page's task
 // picker (pick a task → filter the list, then delete its conversations).
 func (s *Server) pgLLMTasks(w http.ResponseWriter, r *http.Request) {

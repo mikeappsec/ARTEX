@@ -548,6 +548,11 @@ func (s *Server) seedOrchestrationTools() {
 			// operator input requests are an executor concern (captcha/OTP walls)
 			bindings = json.RawMessage(`["worker","pentest"]`)
 		}
+		if t.Name() == "find_poc" || t.Name() == "get_poc" || t.Name() == "run_poc" {
+			// the shared PoC library is for tasks (worker/pentest) and chat (mainagent),
+			// plus the platform agent that curates it.
+			bindings = json.RawMessage(`["auto","worker","pentest","mainagent"]`)
+		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
 	s.refreshBuiltinToolSchemas()

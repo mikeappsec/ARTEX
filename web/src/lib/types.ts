@@ -962,6 +962,17 @@ export interface Settings {
   // Render limits of IM messages; 0 = no truncation. The backend answers 400 outside the bounds.
   notify_summary_max_runes?: number; // summary characters per finding, 0-4000, default 120
   notify_assets_max_shown?: number; // asset names listed per finding, 0-50, default 3
+  // ---- Auto-registration mailbox (the agent provisions a throwaway inbox to complete a target
+  // signup: confirmation link / OTP). Disposable (mail.tm) is the default and needs no config;
+  // the IMAP catch-all is the fallback for targets that reject disposable-email domains. ----
+  mailbox_disable_disposable?: boolean; // turn the disposable backend off (owned-only)
+  mailbox_disposable_base_url?: string; // override the temp-mail API base (empty = mail.tm)
+  mailbox_imap_host?: string;
+  mailbox_imap_port?: string; // default 993
+  mailbox_imap_username?: string; // the catch-all mailbox login
+  mailbox_imap_password_set?: boolean; // read: whether a password is stored (value never returned)
+  mailbox_imap_password?: string; // write-only: send on PUT to set/clear
+  mailbox_domain?: string; // catch-all domain; owned inboxes are <random>@domain
 }
 
 // ---- Vulnerability IM push ----
@@ -1041,7 +1052,7 @@ export interface NotificationDelivery {
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses" | "ollama";
+  format: "openai" | "anthropic" | "openai-responses" | "ollama" | "claude-cli";
   base_url?: string;
   proxy?: string;
   model: string;
@@ -1263,6 +1274,13 @@ export interface Tool {
   exec?: Record<string, any>; // custom tool execution spec (kind!=builtin)
   deferred?: boolean; // schema deferred (SearchExtraTools/ExecuteExtraTool)
   calls?: number; // persistent runtime invocation count (older APIs may omit it)
+  // PoC library metadata (custom tools): when is_poc, this tool is a shared CVE
+  // PoC reachable via find_poc/get_poc/run_poc across tasks and chat.
+  is_poc?: boolean;
+  cve?: string;
+  product?: string;
+  tags?: string[];
+  refs?: string[];
 }
 
 // ---- Stats ----
@@ -1336,6 +1354,15 @@ export type TaskCredential = TaskCredentialInput & {
   note: string;
   created_at: string;
   updated_at: string;
+};
+
+// Result of bulk-importing a pasted browser cookie table: one jar credential per
+// cookie domain, plus any lines that could not be parsed.
+export type CookieImportResult = {
+  created: TaskCredential[];
+  domains: number;
+  cookies: number;
+  skipped: string[];
 };
 
 

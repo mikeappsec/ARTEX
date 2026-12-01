@@ -370,7 +370,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama')),
+    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','ollama','claude-cli','codex-cli')),
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
@@ -425,12 +425,14 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS priority     INTEGER NOT NULL 
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS pool_exclude BOOLEAN NOT NULL DEFAULT false;
 -- Streaming toggle; backfills old databases. Default true = keep existing streaming behavior; old configs upgrade transparently.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL DEFAULT true;
--- Relax the format constraint to allow openai-responses (OpenAI Responses API) and
--- ollama (local Ollama server, keyless OpenAI-compatible endpoint); backfills old databases.
--- Runs at every startup, idempotent: drop the old CHECK first, then create the new four-value CHECK.
+-- Relax the format constraint to allow openai-responses (OpenAI Responses API),
+-- ollama (local Ollama server, keyless OpenAI-compatible endpoint), codex-cli (ChatGPT
+-- subscription via the Codex CLI, keyless) and claude-cli
+-- (Claude subscription via the Claude Code CLI, keyless); backfills old databases.
+-- Runs at every startup, idempotent: drop the old CHECK first, then create the new CHECK.
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
-    CHECK (format IN ('openai','anthropic','openai-responses','ollama'));
+    CHECK (format IN ('openai','anthropic','openai-responses','ollama','claude-cli','codex-cli'));
 
 -- Output cap and its field name; backfills old databases. Defaults 0 / '' = send no cap and keep the max_tokens field name;
 -- old configs behave exactly as before.
@@ -984,6 +986,16 @@ CREATE TABLE IF NOT EXISTS tools (
 DROP TRIGGER IF EXISTS trg_tools_upd ON tools;
 CREATE TRIGGER trg_tools_upd BEFORE UPDATE ON tools
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+-- PoC library: a custom (system=false) tool can be flagged as a shared CVE PoC /
+-- exploit script, carrying the metadata the find_poc/get_poc/run_poc tools search
+-- and display. The script body stays in `exec` (kind=script|command), reusing the
+-- custom-tool executor (target gate / timeout / egress). Built-in tools ignore these.
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS is_poc  BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS cve     TEXT    NOT NULL DEFAULT '';
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS product TEXT    NOT NULL DEFAULT '';
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS tags    JSONB   NOT NULL DEFAULT '[]';
+ALTER TABLE tools ADD COLUMN IF NOT EXISTS refs    JSONB   NOT NULL DEFAULT '[]';
+CREATE INDEX IF NOT EXISTS idx_tools_is_poc ON tools(is_poc) WHERE is_poc;
 
 -- =====================================================================
 -- I. Sessions (chat page)
@@ -1411,6 +1423,22 @@ CREATE TABLE IF NOT EXISTS task_credentials (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (task_id, domain, username)
 );
+
+-- Per-task throwaway mailboxes: the agent provisions one to receive a target's
+-- registration confirmation link / OTP, so account creation runs end-to-end
+-- without a human. provider is 'disposable' (temp-mail API) or 'imap' (operator
+-- catch-all). auth holds the provider's read credential (mail.tm token) and is
+-- disposable, not user data; it is stored as JSONB and cleared on task delete.
+CREATE TABLE IF NOT EXISTS task_mailboxes (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    address    TEXT NOT NULL,
+    provider   TEXT NOT NULL,
+    auth       JSONB NOT NULL DEFAULT '{}',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, address)
+);
+CREATE INDEX IF NOT EXISTS idx_task_mailboxes_task ON task_mailboxes(task_id);
 
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;

@@ -16,7 +16,14 @@ import (
 // skill loads. Returns a single plain segment + boundary 0 when there is no global
 // block to add.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
-	sysText += def.FindingGuidance
+	return deferredSystemWithTail(sysText, "", def)
+}
+
+// deferredSystemWithTail is deferredSystem for a prompt with a per-run tail (a
+// worker's intent): the task-wide finding guidance goes BEFORE the tail, so the
+// whole task-wide part forms one prefix that runs can share in the prompt cache.
+func deferredSystemWithTail(sysText, tail string, def DeferredInfo) (system []string, boundary int) {
+	sysText += def.FindingGuidance + tail
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
 		return []string{sysText}, 0

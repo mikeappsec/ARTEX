@@ -27,6 +27,11 @@ RUN npm run build:static
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
+# go.mod has `replace github.com/Autumn-27/norma => ./third_party/norma`, so the
+# replacement module's manifest must be present for `go mod download` to resolve
+# the build list. Copy just its go.mod/go.sum first (not its source), so the
+# dependency-cache layer is still only invalidated by a manifest change.
+COPY third_party/norma/go.mod third_party/norma/go.sum ./third_party/norma/
 RUN go mod download
 COPY . .
 # Reuse the frontend built above; build.sh skips its own frontend step.
@@ -103,12 +108,23 @@ RUN set -eux; \
     rm -rf /opt/sqlmap/.git
 
 # ---------------------------------------------------------------- runtime ---
-FROM python:3.12-slim-bookworm
+# Kali Linux rolling: the execution environment runs INSIDE this container, so the
+# agents' Bash tool / interactive PTY sessions / PoC runners get the Kali toolset
+# directly. (Kali is Debian-based, so the Node/Playwright/bbot steps below are
+# unchanged.) The curated apt set below keeps the image ~3-5 GB rather than pulling
+# the full kali-linux-headless metapackage; add more Kali packages as needed.
+FROM kalilinux/kali-rolling
 ARG TARGETARCH
-# Common tools: ripgrep / curl / vim, plus a set of recon staples (add/remove as needed).
+ARG DEBIAN_FRONTEND=noninteractive
+# Common tools + the python toolchain the later stages assume (the old python base
+# supplied it): python3/venv/pip and python-is-python3 so `python` resolves to
+# python3 (sqlmap's shebang and the bbot venv call bare `python`). Then a curated
+# Kali recon/exploitation set on top of the recon staples.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip xz-utils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      python3 python3-venv python3-pip python-is-python3 \
+      metasploit-framework nikto wpscan hydra gobuster whatweb \
     && rm -rf /var/lib/apt/lists/*
 # Node 22 from the official nodejs.org tarball, verified against its SHASUMS256.txt:
 # bookworm's apt nodejs is 18, Playwright requires >=20, and 20 is end-of-life.
@@ -146,14 +162,25 @@ RUN set -eux; \
 # would fail under a program's egress allowlist.
 ARG BBOT_VERSION=3.0.2
 RUN set -eux; \
-    python -m venv /opt/bbot; \
+    # Kali's python3 is newer than the old python:3.12-slim base, so some bbot
+    # deps (yara-python) have no prebuilt wheel and are built from source. Provide
+    # a C toolchain + yara/openssl build deps for that, then purge it so it does
+    # not bloat the runtime image (bbot does not need a compiler at runtime).
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      build-essential gcc make automake libtool pkg-config flex bison libssl-dev \
+      python3-dev; \
+    python3 -m venv /opt/bbot; \
     /opt/bbot/bin/pip install --no-cache-dir "bbot==${BBOT_VERSION}"; \
     ln -s /opt/bbot/bin/bbot /usr/local/bin/bbot; \
     bbot -y --install-all-deps; \
     bbot --version >/dev/null; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness >/dev/null 2>&1 || true; \
     bbot --dry-run -t example.com -m wafw00f,paramminer_getparams,lightfuzz,sslcert,gowitness --no-color >/tmp/bbot-dry.log 2>&1 || true; \
-    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }
+    ! grep -qE "Installing|ERRR|CRITICAL" /tmp/bbot-dry.log || { cat /tmp/bbot-dry.log; exit 1; }; \
+    apt-get purge -y build-essential gcc make automake libtool pkg-config flex bison libssl-dev python3-dev; \
+    apt-get autoremove -y; \
+    rm -rf /var/lib/apt/lists/*
 
 
 # Preinstall Playwright MCP and CLI (globally) so no npx network download is needed at runtime.
@@ -169,6 +196,16 @@ RUN npm install -g "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" "@playwright/cli@
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
+
+# Claude Code CLI for the claude-cli (subscription) LLM provider. The provider
+# (agent/claudecli.go) shells out to `claude` in headless stream-json mode and
+# authenticates with the operator's Claude subscription OAuth token, which is
+# mounted into the container at $HOME/.claude (see docker-compose.yml). Installed
+# globally so it lands on PATH; CLAUDE_CLI_PATH can then stay unset
+# (resolveClaudeBinary falls back to PATH). Pinned; upgrade deliberately.
+ARG CLAUDE_CODE_VERSION=2.1.329
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+    && claude --version
 WORKDIR /app
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex

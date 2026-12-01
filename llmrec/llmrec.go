@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"iter"
 	"log"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -58,6 +60,40 @@ func workerFrom(ctx context.Context) string {
 	}
 	worker, _ := ctx.Value(workerContextKey{}).(string)
 	return strings.TrimSpace(worker)
+}
+
+type callNoteContextKey struct{}
+
+// callNote collects what a provider reports about how it served one call.
+type callNote struct {
+	mu    sync.Mutex
+	modes []string
+}
+
+// NoteCallMode lets a provider record how it served the current call (the
+// claude-cli backend reports "fresh", "resume" or "stateless"). The mode lands
+// in the call's llm_usage row; a call that made several backend requests (e.g. a
+// malformed-tool-call re-ask) records them joined with "+". No-op outside a
+// Recorder.
+func NoteCallMode(ctx context.Context, mode string) {
+	n, _ := ctx.Value(callNoteContextKey{}).(*callNote)
+	if n == nil || mode == "" {
+		return
+	}
+	n.mu.Lock()
+	n.modes = append(n.modes, mode)
+	n.mu.Unlock()
+}
+
+func withCallNote(ctx context.Context) (context.Context, *callNote) {
+	n := &callNote{}
+	return context.WithValue(ctx, callNoteContextKey{}, n), n
+}
+
+func (n *callNote) mode() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return strings.Join(n.modes, "+")
 }
 
 type usageSinkContextKey struct{}
@@ -119,6 +155,20 @@ func parseSession(s string) (taskID, worker string) {
 	return taskID, worker
 }
 
+// parseIntent extracts the worker intent number from session strings like
+// "exp1-worker-i42" (→ 42); 0 for any other session shape.
+func parseIntent(s string) int64 {
+	i := strings.LastIndex(s, "-worker-i")
+	if i < 0 {
+		return 0
+	}
+	n, err := strconv.ParseInt(s[i+len("-worker-i"):], 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
 // Stream implements llm.Provider. It delegates to the inner provider, accumulates
 // the streamed events to reconstruct the response, and records the full exchange.
 //
@@ -144,6 +194,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		// runtime always supplies the registry id explicitly.
 		taskID = parsedID
 	}
+	intentID := parseIntent(session)
+	ctx, note := withCallNote(ctx)
 
 	// Serialize the request only when storing bodies (this is the expensive part).
 	// Alongside it, attach a Capture so the HTTP transport can hand back the
@@ -177,7 +229,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				status = "error"
 			}
 			// Lightweight metering row — always written.
-			r.recordUsage(ctx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			r.recordUsage(ctx, usageRow{taskID, expID, intentID, worker, note.mode()}, usage, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
@@ -242,6 +294,8 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if taskID == "" {
 		taskID = parsedID
 	}
+	intentID := parseIntent(session)
+	ctx, note := withCallNote(ctx)
 
 	reqBody := ""
 	var capt *Capture
@@ -255,7 +309,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	if err != nil {
 		status = "error"
 	}
-	r.recordUsage(ctx, taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+	r.recordUsage(ctx, usageRow{taskID, expID, intentID, worker, note.mode()}, usage, int(time.Since(start).Milliseconds()), status)
 	if recordBodies {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
@@ -276,7 +330,16 @@ func thinkingText(msg llm.Message) string {
 // zero-token calls with no model, which carry nothing worth metering. The ctx
 // usage sink (if any) sees these calls even when no PostgreSQL recorder is set
 // (r.pg == nil), so a budget also counts calls that are not persisted.
-func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
+// usageRow carries the per-call dimensions of an llm_usage row.
+type usageRow struct {
+	taskID   string
+	expID    int64
+	intentID int64
+	worker   string
+	callMode string
+}
+
+func (r *Recorder) recordUsage(ctx context.Context, row usageRow, usage llm.Usage, latencyMs int, status string) {
 	if r.model == "" && usage.InputTokens == 0 && usage.OutputTokens == 0 &&
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
@@ -288,9 +351,9 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 		return
 	}
 	err := r.pg.InsertLLMUsage(&db.LLMUsage{
-		TaskID:        taskID,
-		ExplorationID: expID,
-		Worker:        worker,
+		TaskID:        row.taskID,
+		ExplorationID: row.expID,
+		Worker:        row.worker,
 		Model:         r.model,
 		ProfileName:   r.prof,
 		LatencyMs:     latencyMs,
@@ -299,6 +362,8 @@ func (r *Recorder) recordUsage(ctx context.Context, taskID string, expID int64, 
 		CacheRead:     usage.CacheReadTokens,
 		CacheWrite:    usage.CacheWriteTokens,
 		Status:        status,
+		IntentID:      row.intentID,
+		CallMode:      row.callMode,
 	})
 	if err != nil {
 		log.Printf("[llmusage] insert: %v", err)

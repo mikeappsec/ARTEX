@@ -41,6 +41,16 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // Experimental: noa context compaction (off by default).
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // Auto-registration mailbox (disposable on by default; IMAP catch-all is the fallback).
+  const [mbDisableDisposable, setMbDisableDisposable] = React.useState(false);
+  const [mbDisposableBaseUrl, setMbDisposableBaseUrl] = React.useState("");
+  const [mbImapHost, setMbImapHost] = React.useState("");
+  const [mbImapPort, setMbImapPort] = React.useState("");
+  const [mbImapUser, setMbImapUser] = React.useState("");
+  const [mbImapPassSet, setMbImapPassSet] = React.useState(false);
+  const [mbImapPassInput, setMbImapPassInput] = React.useState("");
+  const [mbDomain, setMbDomain] = React.useState("");
+  const [savingMailbox, setSavingMailbox] = React.useState(false);
   // Pure frontend preference: bypasses /api/settings, reads and writes localStorage directly.
   const sendMode = useChatSendMode();
 
@@ -58,6 +68,14 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setMbDisableDisposable(!!s.mailbox_disable_disposable);
+    setMbDisposableBaseUrl(s.mailbox_disposable_base_url ?? "");
+    setMbImapHost(s.mailbox_imap_host ?? "");
+    setMbImapPort(s.mailbox_imap_port ?? "");
+    setMbImapUser(s.mailbox_imap_username ?? "");
+    setMbImapPassSet(!!s.mailbox_imap_password_set);
+    setMbImapPassInput("");
+    setMbDomain(s.mailbox_domain ?? "");
   }, []);
 
   const saveWorkers = () => {
@@ -95,6 +113,28 @@ export default function SystemSettingsPage() {
       .then((r) => setPyInterp(r.python_interpreter))
       .catch(() => undefined)
       .finally(() => setSaving(false));
+  };
+
+  const saveMailbox = () => {
+    setSavingMailbox(true);
+    const patch: Partial<Settings> = {
+      mailbox_disable_disposable: mbDisableDisposable,
+      mailbox_disposable_base_url: mbDisposableBaseUrl.trim(),
+      mailbox_imap_host: mbImapHost.trim(),
+      mailbox_imap_port: mbImapPort.trim(),
+      mailbox_imap_username: mbImapUser.trim(),
+      mailbox_domain: mbDomain.trim(),
+    };
+    // Only touch the password when the operator typed one (empty input = leave as-is).
+    if (mbImapPassInput !== "") patch.mailbox_imap_password = mbImapPassInput;
+    api
+      .setSettings(patch)
+      .then((s) => {
+        apply(s);
+        toast.success("Saved auto-registration mailbox settings");
+      })
+      .catch((e) => toast.error("Save failed: " + (e as Error).message))
+      .finally(() => setSavingMailbox(false));
   };
 
   React.useEffect(() => {
@@ -639,6 +679,97 @@ export default function SystemSettingsPage() {
                 Re-detect
               </Button>
               <Button onClick={savePython} disabled={!loaded || saving}>
+                Save
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <RadioTowerIcon className="size-4" />
+              Auto-registration mailbox
+            </CardTitle>
+            <CardDescription>
+              Lets agents register test accounts on a target themselves and receive the confirmation link / OTP, instead of asking you for a login. The{" "}
+              <b>disposable</b> backend (a public temp-mail service) works with no configuration. Configure an <b>IMAP catch-all</b> below as the fallback for
+              targets that reject disposable-email domains; the agent uses it via <code>create_mailbox{"{"}kind:&quot;owned&quot;{"}"}</code>.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <Label className="text-sm">Disable disposable (temp-mail) backend</Label>
+                <p className="text-xs text-muted-foreground">Leave off to keep zero-config disposable inboxes as the default. Turn on for owned-domain only.</p>
+              </div>
+              <Switch checked={mbDisableDisposable} disabled={!loaded || savingMailbox} onCheckedChange={setMbDisableDisposable} />
+            </div>
+            <div className="flex flex-col gap-1">
+              <Label className="text-xs text-muted-foreground">Temp-mail API base URL (optional; empty = mail.tm)</Label>
+              <Input
+                className="font-mono text-sm"
+                placeholder="https://api.mail.tm"
+                value={mbDisposableBaseUrl}
+                disabled={!loaded || savingMailbox}
+                onChange={(e) => setMbDisposableBaseUrl(e.target.value)}
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="flex flex-col gap-1">
+                <Label className="text-xs text-muted-foreground">Catch-all domain (owned inboxes are &lt;random&gt;@domain)</Label>
+                <Input
+                  className="font-mono text-sm"
+                  placeholder="mail.yourdomain.com"
+                  value={mbDomain}
+                  disabled={!loaded || savingMailbox}
+                  onChange={(e) => setMbDomain(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label className="text-xs text-muted-foreground">IMAP host</Label>
+                <Input
+                  className="font-mono text-sm"
+                  placeholder="imap.yourprovider.com"
+                  value={mbImapHost}
+                  disabled={!loaded || savingMailbox}
+                  onChange={(e) => setMbImapHost(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label className="text-xs text-muted-foreground">IMAP port (default 993)</Label>
+                <Input
+                  className="font-mono text-sm"
+                  placeholder="993"
+                  value={mbImapPort}
+                  disabled={!loaded || savingMailbox}
+                  onChange={(e) => setMbImapPort(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label className="text-xs text-muted-foreground">IMAP username (catch-all mailbox login)</Label>
+                <Input
+                  className="font-mono text-sm"
+                  placeholder="catchall@yourdomain.com"
+                  value={mbImapUser}
+                  disabled={!loaded || savingMailbox}
+                  onChange={(e) => setMbImapUser(e.target.value)}
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label className="text-xs text-muted-foreground">IMAP password {mbImapPassSet ? "(stored — leave empty to keep)" : ""}</Label>
+                <Input
+                  type="password"
+                  className="font-mono text-sm"
+                  placeholder={mbImapPassSet ? "••••••••" : "password"}
+                  value={mbImapPassInput}
+                  disabled={!loaded || savingMailbox}
+                  onChange={(e) => setMbImapPassInput(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <Button onClick={saveMailbox} disabled={!loaded || savingMailbox}>
                 Save
               </Button>
             </div>

@@ -33,6 +33,8 @@ Thumbs.db
 
 # claude code local state
 .claude/
+# claude-cli subscription OAuth credentials, bind-mounted into the container — NEVER commit
+claude-creds/
 
 # single-binary artifact with embedded frontend
 /artex
@@ -69,3 +71,13 @@ posture-runs/
 
 # benchmark runner output (one dir per run)
 benchmark-results/
+artex-stack.env
+.stack/
+artex-dev.exe
+artex-ui.exe
+# any other Windows build artifacts / editor backups (never commit)
+*.exe
+*.exe~
+*~
+server/webui/dist
+web/out

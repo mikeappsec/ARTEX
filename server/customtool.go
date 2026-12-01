@@ -42,6 +42,12 @@ type customToolReq struct {
 	Kind        string          `json:"kind"` // command | script | http
 	Exec        json.RawMessage `json:"exec"`
 	Deferred    bool            `json:"deferred"`
+	// PoC library metadata (optional): mark this custom tool a shared CVE PoC.
+	IsPoc   bool     `json:"is_poc"`
+	CVE     string   `json:"cve"`
+	Product string   `json:"product"`
+	Tags    []string `json:"tags"`
+	Refs    []string `json:"refs"`
 }
 
 var reToolKey = reAgentKey // same rule as agent key: starts with a lowercase letter, lowercase letters/digits/underscores only
@@ -81,6 +87,7 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	if err := pg.CreateCustomTool(&db.Tool{
 		Key: req.Key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
+		IsPoc: req.IsPoc, CVE: req.CVE, Product: req.Product, Tags: req.Tags, Refs: req.Refs,
 	}); err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -123,6 +130,7 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 	if err := pg.UpdateCustomTool(&db.Tool{
 		Key: key, Description: req.Description, Schema: req.Schema, Agents: req.Agents,
 		Enabled: req.Enabled, Kind: req.Kind, Exec: req.Exec, Deferred: req.Deferred,
+		IsPoc: req.IsPoc, CVE: req.CVE, Product: req.Product, Tags: req.Tags, Refs: req.Refs,
 	}); err != nil {
 		writeErr(w, 500, err.Error())
 		return

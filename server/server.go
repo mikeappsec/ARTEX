@@ -235,6 +235,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
+		agent.SetSkillRoot(s.skillDir)                  // gate code-owned skill nudges (wafHelpBlock) on the skill's presence on disk
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg)   // built-in tools table: filter per agent + override description/schema + inject defaults
 		seedPrompts(m.pg)            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
@@ -725,6 +726,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/task-archives/{id}", s.getTaskArchive)
 	mux.HandleFunc("GET /api/tasks/{id}/credentials", s.listTaskCredentials)
 	mux.HandleFunc("POST /api/tasks/{id}/credentials", s.addTaskCredential)
+	mux.HandleFunc("POST /api/tasks/{id}/credentials/import", s.importTaskCredentials)
 	mux.HandleFunc("DELETE /api/tasks/{id}/credentials/{cid}", s.deleteTaskCredential)
 	mux.HandleFunc("POST /api/tasks/{id}/archive", s.queueTaskArchive)
 	mux.HandleFunc("POST /api/tasks/archive/batch", s.queueTaskArchivesBatch)
@@ -812,7 +814,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/tokens", s.tokenStats)
 	mux.HandleFunc("GET /api/tokens/daily", s.tokenDailyStats)
 	mux.HandleFunc("GET /api/tokens/conversations", s.conversationTokens)
-	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats) // global llm_usage aggregation (new dashboard view)
+	mux.HandleFunc("GET /api/tokens/usage", s.pgUsageStats)         // global llm_usage aggregation (new dashboard view)
+	mux.HandleFunc("GET /api/tokens/breakdown", s.pgUsageBreakdown) // spend by lane + call mode (fresh/resume/stateless), per intent
 
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("POST /api/gc", s.gc)
@@ -1606,12 +1609,12 @@ type createTaskReq struct {
 	CategoryID           *int64   `json:"category_id,omitempty"`
 	Description          string   `json:"description"`
 	Goal                 string   `json:"goal"`
-	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`    // the LLM profile to run this task on; omitted/null = use the active profile
-	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"`   // ordered task-level profile chain; the first entry takes effect initially
-	SourceTaskIDs        []string `json:"source_task_ids,omitempty"`   // direct, read-only inherited source tasks
-	CompanyIDs           []int64  `json:"company_ids,omitempty"`       // links the company scope and snapshots its current assets; does not copy assets or force intent generation
+	LLMProfileID         *int64   `json:"llm_profile_id,omitempty"`  // the LLM profile to run this task on; omitted/null = use the active profile
+	LLMProfileIDs        []int64  `json:"llm_profile_ids,omitempty"` // ordered task-level profile chain; the first entry takes effect initially
+	SourceTaskIDs        []string `json:"source_task_ids,omitempty"` // direct, read-only inherited source tasks
+	CompanyIDs           []int64  `json:"company_ids,omitempty"`     // links the company scope and snapshots its current assets; does not copy assets or force intent generation
 	TimeoutSeconds       int      `json:"timeout_seconds"`
-	LLMRotate            *bool    `json:"llm_rotate"`             // task-level timeout (seconds); 0/omitted = no limit
+	LLMRotate            *bool    `json:"llm_rotate"`                  // task-level timeout (seconds); 0/omitted = no limit
 	PlanHeartbeatSeconds int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	PlanQuietMode        *bool    `json:"plan_quiet_mode,omitempty"`   // planner quiet-mode switch (#86); omitted = default on; false = edge rounds always plan
 	TargetGate           *bool    `json:"target_gate,omitempty"`       // approval gate for asset targets, opt-in; omitted/null = off
@@ -3527,7 +3530,23 @@ func (s *Server) settingsPayload() map[string]any {
 		// Render limits of IM messages; 0 = no truncation.
 		"notify_summary_max_runes": limits.SummaryRunes,
 		"notify_assets_max_shown":  limits.AssetsShown,
+		// Auto-registration mailbox. Disposable (mail.tm) is on by default and needs no
+		// config; the IMAP catch-all is the fallback for targets that reject disposable
+		// domains. The IMAP password is write-only (echoed as a set flag).
+		"mailbox_disable_disposable":  s.m.pg.GetBool(agent.SettingMailboxDisableDisposable, false),
+		"mailbox_disposable_base_url": settingString(s.m.pg, agent.SettingMailboxDisposableBaseURL),
+		"mailbox_imap_host":           settingString(s.m.pg, agent.SettingMailboxIMAPHost),
+		"mailbox_imap_port":           settingString(s.m.pg, agent.SettingMailboxIMAPPort),
+		"mailbox_imap_username":       settingString(s.m.pg, agent.SettingMailboxIMAPUsername),
+		"mailbox_imap_password_set":   settingString(s.m.pg, agent.SettingMailboxIMAPPassword) != "",
+		"mailbox_domain":              settingString(s.m.pg, agent.SettingMailboxDomain),
 	}
+}
+
+// settingString reads a plain string setting, empty when unset.
+func settingString(pg *db.DB, key string) string {
+	v, _, _ := pg.GetSetting(key)
+	return strings.TrimSpace(v)
 }
 
 // notifyPublicBaseURL reads the external address used in push backlinks.
@@ -3602,6 +3621,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// Render limits of IM messages: summary characters (0-4000) and asset names listed (0-50); 0 = no truncation.
 		NotifySummaryMaxRunes *int `json:"notify_summary_max_runes"`
 		NotifyAssetsMaxShown  *int `json:"notify_assets_max_shown"`
+		// Auto-registration mailbox: the agent provisions a throwaway inbox to complete a
+		// target signup (confirmation link / OTP). Disposable (mail.tm) is the default;
+		// the IMAP catch-all is the fallback for targets that reject disposable domains.
+		// All read per use, no agent rebuild. IMAPPassword: null = keep, "" = clear, masked = keep.
+		MailboxDisableDisposable *bool   `json:"mailbox_disable_disposable"`
+		MailboxDisposableBaseURL *string `json:"mailbox_disposable_base_url"`
+		MailboxIMAPHost          *string `json:"mailbox_imap_host"`
+		MailboxIMAPPort          *string `json:"mailbox_imap_port"`
+		MailboxIMAPUsername      *string `json:"mailbox_imap_username"`
+		MailboxIMAPPassword      *string `json:"mailbox_imap_password"`
+		MailboxDomain            *string `json:"mailbox_domain"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3610,6 +3640,32 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// A masked placeholder echoed back keeps the stored secret, like null.
 	req.BraveKey, req.TavilyKey = keepIfMasked(req.BraveKey), keepIfMasked(req.TavilyKey)
 	req.WebSearchProxy, req.GlobalProxy = keepIfMasked(req.WebSearchProxy), keepIfMasked(req.GlobalProxy)
+	req.MailboxIMAPPassword = keepIfMasked(req.MailboxIMAPPassword)
+	for _, m := range []struct {
+		val *string
+		key string
+	}{
+		{req.MailboxDisposableBaseURL, agent.SettingMailboxDisposableBaseURL},
+		{req.MailboxIMAPHost, agent.SettingMailboxIMAPHost},
+		{req.MailboxIMAPPort, agent.SettingMailboxIMAPPort},
+		{req.MailboxIMAPUsername, agent.SettingMailboxIMAPUsername},
+		{req.MailboxIMAPPassword, agent.SettingMailboxIMAPPassword},
+		{req.MailboxDomain, agent.SettingMailboxDomain},
+	} {
+		if m.val == nil {
+			continue
+		}
+		if err := s.m.pg.SetSetting(m.key, strings.TrimSpace(*m.val)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.MailboxDisableDisposable != nil {
+		if err := s.m.pg.SetBool(agent.SettingMailboxDisableDisposable, *req.MailboxDisableDisposable); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
 			writeErr(w, 500, err.Error())

@@ -2,14 +2,16 @@
 
 import * as React from "react";
 
-import { PlusIcon, TrashIcon } from "lucide-react";
+import { ChevronDownIcon, CookieIcon, PlusIcon, TrashIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { TaskCredential } from "@/lib/types";
 
@@ -24,6 +26,9 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   const [password, setPassword] = React.useState("");
   const [note, setNote] = React.useState("");
   const [adding, setAdding] = React.useState(false);
+  const [cookieText, setCookieText] = React.useState("");
+  const [importing, setImporting] = React.useState(false);
+  const [importMsg, setImportMsg] = React.useState<{ ok: boolean; text: string; skipped: string[] } | null>(null);
 
   const load = React.useCallback(() => {
     api
@@ -61,6 +66,29 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
       setError((e as Error).message);
     } finally {
       setAdding(false);
+    }
+  }
+
+  async function importCookies() {
+    if (!cookieText.trim()) return;
+    setImporting(true);
+    setImportMsg(null);
+    try {
+      const r = await api.importTaskCredentials(taskId, cookieText);
+      const n = r.created.length;
+      setImportMsg({
+        ok: true,
+        text: `Imported ${r.cookies} cookie${r.cookies === 1 ? "" : "s"} into ${n} domain jar${n === 1 ? "" : "s"}${
+          r.skipped.length ? `; ${r.skipped.length} line${r.skipped.length === 1 ? "" : "s"} skipped` : ""
+        }.`,
+        skipped: r.skipped,
+      });
+      setCookieText("");
+      load();
+    } catch (e) {
+      setImportMsg({ ok: false, text: (e as Error).message, skipped: [] });
+    } finally {
+      setImporting(false);
     }
   }
 
@@ -130,6 +158,47 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
           </Button>
           <Input className="sm:col-span-4" placeholder="note (optional, e.g. program alias account)" value={note} onChange={(e) => setNote(e.target.value)} />
         </div>
+
+        <Collapsible className="rounded-md border">
+          <CollapsibleTrigger className="group flex w-full items-center gap-2 px-3 py-2 text-sm font-medium">
+            <CookieIcon className="size-4" />
+            Bulk import cookies
+            <span className="text-muted-foreground text-xs font-normal">paste a browser session</span>
+            <ChevronDownIcon className="ml-auto size-4 transition-transform group-data-[state=open]:rotate-180" />
+          </CollapsibleTrigger>
+          <CollapsibleContent className="flex flex-col gap-2 px-3 pb-3">
+            <p className="text-muted-foreground text-xs">
+              Paste the Chrome DevTools cookie table (Application → Cookies → select rows → copy). ARTEX groups them by
+              domain into one <code>Cookie:</code>-header credential each, so a worker can replay your authenticated
+              session. Only use your own cookies for authorized, in-scope targets.
+            </p>
+            <Textarea
+              className="font-mono text-xs"
+              rows={5}
+              placeholder={"name\tvalue\t.example.com\t/\t2027-01-01T00:00:00.000Z\t…"}
+              value={cookieText}
+              onChange={(e) => setCookieText(e.target.value)}
+            />
+            {importMsg ? (
+              <div className={`text-xs ${importMsg.ok ? "text-muted-foreground" : "text-destructive"}`}>
+                <p>{importMsg.text}</p>
+                {importMsg.skipped.length ? (
+                  <ul className="mt-1 list-disc pl-4 opacity-80">
+                    {importMsg.skipped.slice(0, 8).map((s, i) => (
+                      <li key={i} className="truncate">
+                        {s}
+                      </li>
+                    ))}
+                    {importMsg.skipped.length > 8 ? <li>…and {importMsg.skipped.length - 8} more</li> : null}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            <Button variant="outline" className="self-start" disabled={importing || !cookieText.trim()} onClick={importCookies}>
+              <CookieIcon /> {importing ? "Importing…" : "Import cookies"}
+            </Button>
+          </CollapsibleContent>
+        </Collapsible>
       </CardContent>
     </Card>
   );

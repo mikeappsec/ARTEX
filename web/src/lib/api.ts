@@ -18,6 +18,7 @@ import type {
   AssetInterceptRuleInput,
   TaskCredential,
   TaskCredentialInput,
+  CookieImportResult,
   Audit,
   BatchCategoryItem,
   BatchControlItem,
@@ -289,6 +290,8 @@ export const api = {
   taskCredentials: (id: string) => get<TaskCredential[]>(`/tasks/${id}/credentials`).then((r) => arr(r)),
   addTaskCredential: (id: string, input: TaskCredentialInput) =>
     post<TaskCredential>(`/tasks/${id}/credentials`, input),
+  importTaskCredentials: (id: string, cookies: string) =>
+    post<CookieImportResult>(`/tasks/${id}/credentials/import`, { cookies }),
   deleteTaskCredential: (id: string, cid: number) => del(`/tasks/${id}/credentials/${cid}`),
   renameTaskCategory: (id: number, name: string) => patch<TaskCategory>(`/task-categories/${id}`, { name }),
   deleteTaskCategory: (id: number) => del<{ deleted: number }>(`/task-categories/${id}`),
@@ -1106,11 +1109,11 @@ export const api = {
   resetTool: (key: string) => post<{ ok: boolean }>(`/tools/${key}/reset`, {}),
   // custom tools
   createCustomTool: (
-    t: Pick<Tool, "key" | "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">,
+    t: Pick<Tool, "key" | "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred" | "is_poc" | "cve" | "product" | "tags" | "refs">,
   ) => post<{ key: string }>("/tools/custom", t),
   updateCustomTool: (
     key: string,
-    t: Pick<Tool, "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">,
+    t: Pick<Tool, "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred" | "is_poc" | "cve" | "product" | "tags" | "refs">,
   ) => put<{ ok: boolean }>(`/tools/custom/${key}`, t),
   deleteCustomTool: (key: string) => del<{ deleted: string }>(`/tools/custom/${key}`),
   testCustomTool: (body: { key?: string; kind: string; exec: Record<string, unknown>; params: Record<string, unknown> }) =>

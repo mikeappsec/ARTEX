@@ -27,6 +27,9 @@ func (s *Server) platformTools() []actool.CoreTool {
 		s.toolCreateMCP(),
 		s.toolUpdateMCP(),
 		s.toolDeleteAssetsByHost(),
+		s.toolFindPoc(),
+		s.toolGetPoc(),
+		s.toolRunPoc(),
 	}
 }
 
@@ -171,6 +174,11 @@ type customToolToolInput struct {
 	Agents      []string        `json:"agents"`
 	Deferred    bool            `json:"deferred"`
 	Enabled     *bool           `json:"enabled"`
+	IsPoc       bool            `json:"is_poc"`
+	CVE         string          `json:"cve"`
+	Product     string          `json:"product"`
+	Tags        []string        `json:"tags"`
+	Refs        []string        `json:"refs"`
 }
 
 func customToolSchema(keyDesc string) map[string]any {
@@ -183,6 +191,11 @@ func customToolSchema(keyDesc string) map[string]any {
 		"agents":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "agent keys to bind (optional)"},
 		"deferred":    map[string]any{"type": "boolean", "description": "whether to defer (no effect for the shell kind; enable only for rarely used command/script/http tools)"},
 		"enabled":     map[string]any{"type": "boolean", "description": "whether enabled (default true)"},
+		"is_poc":      map[string]any{"type": "boolean", "description": "mark this as a shared CVE PoC / exploit script in the cross-task library, reachable via find_poc/get_poc/run_poc (kind should be script or command)"},
+		"cve":         strParam("CVE id for a PoC, e.g. CVE-2021-44228 (optional)"),
+		"product":     strParam("affected product/version a PoC targets, e.g. 'Apache Log4j < 2.15' (optional)"),
+		"tags":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "PoC search tags, e.g. [rce, jndi, supply-chain] (optional)"},
+		"refs":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "PoC reference URLs (optional)"},
 	}, "key", "kind")
 }
 
@@ -194,6 +207,7 @@ func toDBTool(a customToolToolInput) *db.Tool {
 	return &db.Tool{
 		Key: a.Key, Description: a.Description, Schema: a.Schema, Agents: a.Agents,
 		Enabled: enabled, Kind: a.Kind, Exec: a.Exec, Deferred: a.Deferred,
+		IsPoc: a.IsPoc, CVE: a.CVE, Product: a.Product, Tags: a.Tags, Refs: a.Refs,
 	}
 }
 

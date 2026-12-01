@@ -50,6 +50,10 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+	// rolling carries a task's previous planning round into the next one (see
+	// planner_rolling.go).
+	rollMu  sync.Mutex
+	rolling map[int64]*plannerRolling
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -446,9 +450,28 @@ Task goal: {{.Goal}}
 
 No duplicates, no padding; but when the goal is unmet and there are uncovered, deeper plays, dispatch them. Concise, focused, efficient.`
 
+// plannerGoalPointer is rendered in place of {{.Goal}}; the goal itself is stated
+// at the end of the system prompt (see plannerSystemParts).
+const plannerGoalPointer = `(stated under "Task goal" at the end of these instructions)`
+
+// plannerSystem is the planner's full system prompt (shared part + task tail).
 func plannerSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + untrustedDataRules + artifactSpec(workDir) + noiseProfileBlock()
+	shared, tail := plannerSystemParts(goal, dataDir, workDir)
+	return shared + tail
+}
+
+// plannerSystemParts splits the planner's system prompt into the part that is the
+// same for every task and the per-task tail (work dir, goal). The template's
+// {{.Goal}} sits ~400 chars into a ~25K-char body, so rendering the goal there
+// made every task's planner prompt unique from that point on and nothing after
+// it could be served from the prompt cache across tasks. Rendering a pointer
+// there and stating the goal at the end keeps the whole body shared; it works
+// for edited (DB) templates too, since they use the same {{.Goal}} variable.
+func plannerSystemParts(goal, dataDir, workDir string) (shared, tail string) {
+	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: plannerGoalPointer, DataDir: dataDir, Now: nowStr()})
+	shared = body + untrustedDataRules + noiseProfileBlock() + wafHelpBlock()
+	tail = artifactSpec(workDir) + "\n\nTask goal: " + goal
+	return shared, tail
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -492,12 +515,44 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// risk). situational is spliced into input below.
 	// One envelope (one fresh nonce) per user message (#124, F3).
 	env := newDataEnvelope()
-	situational := plannerSituational(triggers, storeTriggerLookup(ts), tsx.graphOverviewData(), env)
+	data := tsx.graphOverviewData()
+	tc := taskClockFrom(ctx)
+	budgetRound, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
+	// This task's work dir <workDir>/tasks/<taskID>; create it first.
+	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
+	// Shared part first, this task's part (constraints, work dir, goal) last, so
+	// the planning body is one cacheable prefix across tasks.
+	shared, taskTail := plannerSystemParts(goal, p.workDir, taskDir)
+	shared += p.lessonsBlock
+	constraints := ""
+	if p.wantConstraints() {
+		constraints = constraintBlock(ts)
+		taskTail = constraints + taskTail // inject the operation constraints (if any) into the system prompt, bounding exploration
+	}
+	system, boundary := deferredSystemWithTail(shared, taskTail, def)
+
+	// Continue the previous round's conversation when allowed, sending only the
+	// overview sections that changed (planner_rolling.go); otherwise a fresh
+	// round with the full overview.
+	systemFP := fingerprint(system)
+	prev := p.takeRolling(ts.ID())
+	curOverview := overviewJSON(data)
+	rolling := prev.continues(systemFP, tc.Final || budgetRound.WrapUp)
+	shown, deltaNote := data, ""
+	if rolling {
+		var unchanged []string
+		shown, unchanged = overviewDelta(prev.overview, curOverview, data)
+		deltaNote = overviewDeltaNote(unchanged)
+	}
+	situational := plannerSituational(triggers, storeTriggerLookup(ts), shown, env)
+	if deltaNote != "" {
+		situational = deltaNote + situational
+	}
 	// Task-level deadline / endgame mode (injected via ctx, see taskclock.go). On the
 	// endgame round, the task-timeout planner wrap-up prompt is spliced into this
 	// round's user input (along with situational) as [this round's operating
 	// instruction], so it only makes the final goal judgment and produces no new intents.
-	tc := taskClockFrom(ctx)
 	if tc.Final {
 		situational += "\n\n[Task endgame wrap-up (special instruction for this round, overriding the normal planning flow above)]: " + resolveTaskTimeoutWrapup("planner")
 	}
@@ -506,18 +561,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	situational += plannerBudgetBlock(ctx)
 	// Coverage ledger (coverage-only): compact line each round; capped gap list on a
 	// wrap-up round. Its agent-reported gap lines are framed with this message's env.
-	budgetRound, _ := ctx.Value(budgetRoundKey{}).(BudgetRound)
 	situational += tsx.coverageLedgerBlock(tc.Final || budgetRound.WrapUp, env)
-	// This task's work dir <workDir>/tasks/<taskID>; create it first.
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
-	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir) + p.lessonsBlock
-	constraints := ""
-	if p.wantConstraints() {
-		constraints = constraintBlock(ts)
-		sysBody += constraints // inject the operation constraints (if any) into the system prompt, bounding exploration
-	}
-	system, boundary := deferredSystem(sysBody, def)
 	// The planner has no wall-clock budget of its own; when a deadline exists, clamp
 	// MaxDuration to the remainder so a running planning round enters wrap-up when the
 	// task hits its deadline (timeout → task-timeout prompt; turns → per-run prompt).
@@ -547,6 +591,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BashEnv:               proxyEnv(p.proxyAddr, p.proxyCACert), // Bash subcommands go through the proxy + trust its CA by default
 		WorkingDir:            taskDir,                              // this task's work dir <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
+		MaxToolOutputChars:    toolOutputChars(),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0=unlimited; with a deadline = time remaining until it
 		Compaction:            compactionConfig(p.compactionWindow()),
@@ -598,12 +643,22 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// enters wrap-up in place (on the live ctx), so a stuck single round no longer
 	// bypasses wrap-up — no external hard-ctx backstop needed. ctx carries only
 	// pause / kill / shutdown.
-	_, _, err = captureRun(ctx, opts, input,
+	s := agentcore.NewSession(opts)
+	defer s.Close() // release the session's background-task manager (temp dir + processes)
+	rounds := 1
+	if rolling {
+		s.Seed(prev.msgs)
+		rounds = prev.rounds + 1
+	}
+	_, _, err = captureRunSession(ctx, s, input,
 		func(r db.Activity) {
 			if emit != nil {
 				r.Worker = "planner" // planner activity has no intent_id (it generates them)
 				emit(r)
 			}
 		})
+	if err == nil && plannerRollingEnabled() {
+		p.putRolling(ts.ID(), &plannerRolling{msgs: s.Messages(), overview: curOverview, rounds: rounds, systemFP: systemFP})
+	}
 	return tsx.GoalMet, tsx.Reason, err
 }

@@ -41,6 +41,16 @@ func TestTaskIDContextUsesExplicitRegistryID(t *testing.T) {
 	}
 }
 
+func TestParseIntent(t *testing.T) {
+	for s, want := range map[string]int64{
+		"exp12-worker-i99": 99, "exp2-planner": 0, "conv-7": 0, "exp3-worker-ix": 0, "": 0,
+	} {
+		if got := parseIntent(s); got != want {
+			t.Errorf("parseIntent(%q)=%d want %d", s, got, want)
+		}
+	}
+}
+
 func TestParseSessionFallbackIsExplorationScoped(t *testing.T) {
 	taskID, worker := parseSession("exp12-worker-i99")
 	if taskID != "12" || worker != "worker" {
@@ -88,7 +98,7 @@ func TestUsageSinkSeesMeteredCalls(t *testing.T) {
 	// A call that gets no llm_usage row (no model, zero usage) is not seen either.
 	got = nil
 	empty := Wrap(completeProvider{}, nil, "", "", "", "", nil)
-	empty.recordUsage(ctx, "", 0, "", llm.Usage{}, 0, "ok")
+	empty.recordUsage(ctx, usageRow{}, llm.Usage{}, 0, "ok")
 	if len(got) != 0 {
 		t.Fatalf("sink saw an unmetered call: %+v", got)
 	}

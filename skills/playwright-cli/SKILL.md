@@ -340,6 +340,76 @@ playwright-cli close-all
 playwright-cli kill-all
 ```
 
+## Authenticated registration & login (anti-bot targets)
+
+Use the **real browser instead of curl** to register or sign in when a target blocks
+automated clients — a bot/WAF `400` after the first request, a JS-gated form, or a
+filter on the runtime's datacenter IP. Chromium runs real JS with a real TLS/header
+fingerprint, so it gets past checks that curl trips. The framework automates the
+whole loop — including the email confirmation and session reuse — so you do **not**
+need the operator to hand you a login.
+
+End-to-end flow:
+
+1. **Egress** — route the browser through the operator's egress proxy so the origin
+   is not a flagged datacenter IP (see *Egress* below), and verify the exit IP first.
+2. **Mailbox** — get a throwaway address with the **`create_mailbox`** tool; that
+   address is what you register with.
+3. **Open + submit the real signup/login** (learn the fields from a snapshot; don't
+   guess):
+   ```bash
+   playwright-cli open --persistent https://TARGET/signup
+   playwright-cli snapshot
+   playwright-cli fill e_email "<address from create_mailbox>"
+   playwright-cli fill e_password "Str0ng-Unique-Pass!23"
+   playwright-cli click e_submit
+   playwright-cli snapshot
+   ```
+4. **Email confirmation / OTP** — read it with the **`read_mailbox`** tool
+   (`read_mailbox{mailbox_id:.., wait_seconds:60}` returns the verification `links[]`
+   and `codes[]` already extracted), then complete the step:
+   ```bash
+   playwright-cli goto "<confirmation link from read_mailbox>"
+   # or, for a code field:
+   # playwright-cli fill e_otp "<code from read_mailbox>" ; playwright-cli click e_verify
+   ```
+5. **Confirm you're in** — `playwright-cli find "Log out"` (or any logged-in marker).
+6. **Capture the session so curl/http can reuse it**:
+   ```bash
+   playwright-cli --json cookie-list > cookies.json
+   ```
+   then call the **`save_browser_session`** tool with those cookies. It stores a
+   per-domain `Cookie:` header as a task credential (CDN / bot-manager cookies ride
+   along, so the replay is not WAF-blocked); `list_task_credentials` surfaces it for
+   authenticated testing. Use `playwright-cli state-save auth.json` /
+   `state-load auth.json` to carry the whole browser storage state across steps.
+7. **Record the account** with `save_task_credential` (address + password) so the
+   login survives, then `playwright-cli close`.
+
+### Egress (route the browser through a non-datacenter IP)
+
+Curl/WebFetch already route through the operator's **Global egress proxy** (set in
+Settings). The browser needs the proxy set at launch — then **verify the exit IP
+before registering**:
+
+```bash
+# pw-proxy.json: {"use":{"proxy":{"server":"http://user:pass@host:port"}}}
+playwright-cli open --config=./pw-proxy.json
+playwright-cli goto https://api.ipify.org
+playwright-cli --raw eval "document.body.innerText"   # must be the residential egress, not the datacenter IP
+```
+
+If your `playwright-cli` build names the proxy option differently, set it via
+`run-code` at context creation — the success test is the **verified exit IP**, not
+the flag.
+
+### Scope note
+
+This is for the **engagement's own in-scope target app**. Do not use it to defeat a
+major platform's production anti-abuse (e.g. `facebook.com`): that is out of scope
+and an arms race (datacenter IP → residential → checkpoint → SMS/2FA/ID). When a
+public platform blocks automated signup, treat it as off-target, not a puzzle.
+
 ## Installation
 
 If global `playwright-cli` command is not available, try a local version via `npx playwright cli`:

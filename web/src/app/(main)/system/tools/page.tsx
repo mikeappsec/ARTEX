@@ -333,6 +333,11 @@ function ToolGridCard({ tool, onClick }: { tool: Tool; onClick: () => void }) {
             deferred
           </Badge>
         )}
+        {tool.is_poc && (
+          <Badge variant="outline" className="border-amber-500/50 px-1.5 py-0 text-[10px] text-amber-600 dark:text-amber-400">
+            PoC{tool.cve ? ` · ${tool.cve}` : ""}
+          </Badge>
+        )}
         {!tool.enabled && (
           <Badge variant="outline" className="text-destructive px-1.5 py-0 text-[10px]">
             Disabled
@@ -556,6 +561,11 @@ function CustomToolDialog({
   const [bound, setBound] = React.useState<string[]>([]);
   const [deferred, setDeferred] = React.useState(false);
   const [enabled, setEnabled] = React.useState(true);
+  const [isPoc, setIsPoc] = React.useState(false);
+  const [cve, setCve] = React.useState("");
+  const [product, setProduct] = React.useState("");
+  const [tagsText, setTagsText] = React.useState(""); // comma-separated
+  const [refsText, setRefsText] = React.useState(""); // one per line
   const [saving, setSaving] = React.useState(false);
   const [paramsText, setParamsText] = React.useState("");
   const [testing, setTesting] = React.useState(false);
@@ -569,6 +579,7 @@ function CustomToolDialog({
       setKey(""); setDescription(""); setKind("shell");
       setEx({ command: "", code: "", method: "GET", url: "", headers: "", body: "", timeout_ms: "", proxy: "", use_recording_proxy: false });
       setSchemaText(""); setBound([]); setDeferred(false); setEnabled(true);
+      setIsPoc(false); setCve(""); setProduct(""); setTagsText(""); setRefsText("");
       return;
     }
     const t = edit;
@@ -591,6 +602,11 @@ function CustomToolDialog({
     setBound(t.agents ?? []);
     setDeferred(!!t.deferred);
     setEnabled(t.enabled);
+    setIsPoc(!!t.is_poc);
+    setCve(t.cve ?? "");
+    setProduct(t.product ?? "");
+    setTagsText((t.tags ?? []).join(", "));
+    setRefsText((t.refs ?? []).join("\n"));
   }, [edit]);
 
   const toggleAgent = (k: string) => setBound((b) => (b.includes(k) ? b.filter((x) => x !== k) : [...b, k]));
@@ -627,7 +643,15 @@ function CustomToolDialog({
       }
     }
     setSaving(true);
-    const payload = { description, schema: kind === "shell" ? {} : schema, agents: bound, enabled, kind, exec: buildExec(), deferred: kind === "shell" ? false : deferred };
+    const poc = isPoc && kind !== "shell";
+    const tags = tagsText.split(",").map((s) => s.trim()).filter(Boolean);
+    const refs = refsText.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+    const payload = {
+      description, schema: kind === "shell" ? {} : schema, agents: bound, enabled, kind,
+      exec: buildExec(), deferred: kind === "shell" ? false : deferred,
+      is_poc: poc, cve: poc ? cve.trim() : "", product: poc ? product.trim() : "",
+      tags: poc ? tags : [], refs: poc ? refs : [],
+    };
     try {
       if (isNew) await api.createCustomTool({ key: key.trim(), ...payload });
       else await api.updateCustomTool(tool!.key, payload);
@@ -801,6 +825,28 @@ function CustomToolDialog({
               </label>
             )}
           </div>
+
+          {kind !== "shell" && (
+            <div className="grid gap-2 rounded-md border p-3">
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <Switch checked={isPoc} onCheckedChange={setIsPoc} /> Shared PoC (CVE library)
+              </label>
+              <p className="text-muted-foreground text-xs">
+                Publish this script to the cross-task PoC library so any task or chat can discover and run it via
+                find_poc / get_poc / run_poc. Use kind <code>script</code> (Python) or <code>command</code>.
+              </p>
+              {isPoc && (
+                <div className="grid gap-2">
+                  <div className="grid gap-1.5 sm:grid-cols-2">
+                    <Input placeholder="CVE id, e.g. CVE-2021-44228" value={cve} onChange={(e) => setCve(e.target.value)} />
+                    <Input placeholder="Affected product, e.g. Apache Log4j < 2.15" value={product} onChange={(e) => setProduct(e.target.value)} />
+                  </div>
+                  <Input placeholder="tags, comma-separated: rce, jndi, supply-chain" value={tagsText} onChange={(e) => setTagsText(e.target.value)} />
+                  <Textarea className="text-xs" rows={2} placeholder="reference URLs, one per line" value={refsText} onChange={(e) => setRefsText(e.target.value)} />
+                </div>
+              )}
+            </div>
+          )}
 
           {kind !== "shell" && (
             <div className="grid gap-1.5 rounded-md border p-3">

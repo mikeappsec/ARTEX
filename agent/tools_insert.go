@@ -682,6 +682,13 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// Task credentials (#3): reuse user-declared test accounts, record
 		// self-registered ones so they are not forgotten.
 		t.saveTaskCredential(), t.listTaskCredentials(),
+		// Mailbox: provision a throwaway inbox + read it, so the worker can register
+		// an account on the target end-to-end (confirmation link / OTP) without the
+		// operator supplying credentials.
+		t.createMailbox(), t.readMailbox(),
+		// Session bridge: persist a browser-driven login (playwright-cli cookies) as a
+		// replayable Cookie-header credential, so authenticated curl/http can reuse it.
+		t.saveBrowserSession(),
 		// Cross-work review: a worker can also reuse other works' observations to avoid
 		// duplicate work.
 		// search_all_worker_traces: no need to know an intent_id first — fish out matching

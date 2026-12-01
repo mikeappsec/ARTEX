@@ -24,6 +24,13 @@ type LLMUsage struct {
 	CacheRead     int    `json:"cache_read"`
 	CacheWrite    int    `json:"cache_write"`
 	Status        string `json:"status"` // ok | error
+	// IntentID is the worker intent the call served (0 = not a worker call),
+	// parsed from session ids like "exp1-worker-i42".
+	IntentID int64 `json:"intent_id,omitempty"`
+	// CallMode is how a session-based provider served the call, e.g. the
+	// claude-cli backend's "fresh" / "resume" / "stateless" ("" = not reported).
+	// It is what makes full-transcript replays visible in the ledger.
+	CallMode string `json:"call_mode,omitempty"`
 }
 
 const llmUsageSchema = `
@@ -45,6 +52,8 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS intent_id BIGINT;
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS call_mode TEXT;
 `
 
 // EnsureLLMUsageTable creates the llm_usage metering table if it does not exist.
@@ -66,16 +75,98 @@ func (d *DB) EnsureLLMUsageTable() error {
 // InsertLLMUsage appends one metering row. Best-effort: callers log and continue on
 // error (a lost metering row must never break the LLM call).
 func (d *DB) InsertLLMUsage(u *LLMUsage) error {
-	var expID any
+	var expID, intentID any
 	if u.ExplorationID > 0 {
 		expID = u.ExplorationID
 	}
+	if u.IntentID > 0 {
+		intentID = u.IntentID
+	}
 	_, err := d.Exec(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11)`,
+INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, intent_id, call_mode)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,$12,NULLIF($13,''))`,
 		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
-		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status)
+		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status,
+		intentID, u.CallMode)
 	return err
+}
+
+// UsageBucket is one slice of token spend in a usage breakdown.
+type UsageBucket struct {
+	Worker           string `json:"worker"`              // agent lane (worker / planner / compactor / ...)
+	CallMode         string `json:"call_mode,omitempty"` // fresh / resume / stateless ("" = not reported)
+	IntentID         int64  `json:"intent_id,omitempty"`
+	Calls            int    `json:"calls"`
+	InputTokens      int    `json:"input_tokens"`
+	OutputTokens     int    `json:"output_tokens"`
+	CacheReadTokens  int    `json:"cache_read_tokens"`
+	CacheWriteTokens int    `json:"cache_write_tokens"`
+}
+
+// UsageBreakdown slices token spend by agent lane and call mode over the past
+// `days` days (default 7), optionally for one task (taskID "" = all tasks). It
+// answers "which agent spends the tokens, and how much of it is full replays".
+// Rows are ordered by cache writes + output, the two most expensive buckets.
+func (d *DB) UsageBreakdown(taskID string, days int) ([]UsageBucket, error) {
+	if days <= 0 {
+		days = 7
+	}
+	rows, err := d.Query(`
+SELECT COALESCE(worker,''), COALESCE(call_mode,''), COUNT(*),
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage
+WHERE ts >= now() - ($1 * interval '1 day') AND ($2 = '' OR COALESCE(task_id,'') = $2)
+GROUP BY 1, 2
+ORDER BY SUM(cache_write) + SUM(output_tokens) DESC`, days, taskID)
+	if err != nil {
+		return nil, err
+	}
+	return scanUsageBuckets(rows, false)
+}
+
+// UsageByIntent returns a task's token spend per worker intent, costliest first
+// (cache writes + output), capped at limit rows (default 50).
+func (d *DB) UsageByIntent(taskID string, limit int) ([]UsageBucket, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := d.Query(`
+SELECT 'worker', '', intent_id, COUNT(*),
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage
+WHERE COALESCE(task_id,'') = $1 AND intent_id IS NOT NULL
+GROUP BY intent_id
+ORDER BY SUM(cache_write) + SUM(output_tokens) DESC
+LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanUsageBuckets(rows, true)
+}
+
+func scanUsageBuckets(rows interface {
+	Next() bool
+	Scan(...any) error
+	Err() error
+	Close() error
+}, withIntent bool) ([]UsageBucket, error) {
+	defer rows.Close()
+	out := []UsageBucket{}
+	for rows.Next() {
+		var b UsageBucket
+		dest := []any{&b.Worker, &b.CallMode}
+		if withIntent {
+			dest = append(dest, &b.IntentID)
+		}
+		dest = append(dest, &b.Calls, &b.InputTokens, &b.OutputTokens, &b.CacheReadTokens, &b.CacheWriteTokens)
+		if err := rows.Scan(dest...); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // TokenByModel aggregates a task's LLM token usage grouped by model, most-used

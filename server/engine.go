@@ -537,6 +537,48 @@ type steerHooks struct {
 	// budget meters this intent's run (nil = no budget). Once exhausted, every tool
 	// but the write-back ones is refused with the wrap-up instruction.
 	budget *agent.IntentMeter
+	// writeNudged records that the "you are ending without writing anything back"
+	// reminder was already given this intent (nil = layer off). Shared pointer,
+	// like nudges.
+	writeNudged *atomic.Bool
+	// repeats refuses a tool call repeated verbatim too often in one run (nil = off).
+	repeats *repeatGuard
+}
+
+// noWriteBackNudge is injected once when a worker ends its run with a plain-text
+// reply and has written nothing back: such a run used to finish as "done" with
+// nothing recorded — most often the model announced its next step instead of
+// taking it, or kept its conclusion in the reply text, where the planner only
+// sees an 800-character excerpt.
+const noWriteBackNudge = "[No write-back reminder] You are ending this intent without having recorded anything (no record_fact, report_finding, insert_assets or record_coverage call in this run). " +
+	"If you meant to continue, make the tool call now instead of describing it. " +
+	"If you have results, record them now. If the direction turned out to be a dead end, record that conclusion and its evidence with record_fact — a ruled-out direction is a result the planner needs. " +
+	"Then end with one plain-text sentence summarizing the outcome."
+
+// wroteBack reports whether any assistant turn in messages called a write-back
+// tool (the ones the budget wrap-up still allows).
+func wroteBack(messages []llm.Message) bool {
+	for _, m := range messages {
+		if m.Role != llm.RoleAssistant {
+			continue
+		}
+		for _, u := range m.ToolUses() {
+			if !agent.BudgetWrapupBlocks(u.Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isTextOnlyTurn reports whether the latest assistant turn has text but no tool call.
+func isTextOnlyTurn(messages []llm.Message) bool {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if m := messages[i]; m.Role == llm.RoleAssistant {
+			return strings.TrimSpace(m.Text()) != "" && len(m.ToolUses()) == 0
+		}
+	}
+	return false
 }
 
 // Default number of reruns for idle turns (thinking only, neither body text nor tool
@@ -581,6 +623,10 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 	if h.budget != nil && agent.BudgetWrapupBlocks(name) && h.budget.Exhausted() {
 		return true, agent.WorkerBudgetWrapup, nil
 	}
+	if !h.repeats.allow(name, input) {
+		log.Printf("[work %s] refused a repeated %s call", h.label, name)
+		return true, repeatRefusal, nil
+	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
 	}
@@ -608,7 +654,14 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	}
 	// inner has already decided to hard-stop, or is already injecting its own rerun message → respect it and add nothing.
 	// limit<=0 = the user configured the "empty response retry count" as -1, i.e. explicitly disabled this layer.
-	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
+	if prevent || len(blocking) > 0 {
+		return prevent, blocking, msg
+	}
+	if h.writeNudged != nil && isTextOnlyTurn(messages) && !wroteBack(messages) && h.writeNudged.CompareAndSwap(false, true) {
+		log.Printf("[work %s] ending with nothing written back, injecting the write-back reminder", h.label)
+		return false, []string{noWriteBackNudge}, ""
+	}
+	if h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
 		return prevent, blocking, msg
 	}
 	n := h.nudges.Add(1)
@@ -1144,12 +1197,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// nudges deliberately sits outside the model_error rerun loop: the idle-turn rerun
 	// cap is a per-intent total, and one rerun round must not reset it back to zero.
 	hooks := steerHooks{
-		inner:  t.Guard.Hooks(),
-		drain:  func() (string, bool) { return e.drainSteer(iid) },
-		nudges: &atomic.Int64{},
-		limit:  e.emptyTurnNudgeLimit(),
-		label:  label,
-		budget: meter,
+		inner:       t.Guard.Hooks(),
+		drain:       func() (string, bool) { return e.drainSteer(iid) },
+		nudges:      &atomic.Int64{},
+		writeNudged: &atomic.Bool{},
+		limit:       e.emptyTurnNudgeLimit(),
+		label:       label,
+		budget:      meter,
+		repeats:     newRepeatGuard(),
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)

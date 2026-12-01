@@ -2194,6 +2194,22 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	provider := strings.TrimSpace(req.Provider)
+	// claude-cli reaches Claude through the local Claude Code binary, not an HTTP
+	// endpoint, so there is no remote model list to query and no key to gate on.
+	// Offer the common Claude model ids so the UI dropdown is still populated.
+	if provider == "claude-cli" {
+		writeJSON(w, 200, map[string]any{"ok": true, "models": []string{
+			"claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5",
+		}})
+		return
+	}
+	// codex-cli: same story for the ChatGPT subscription via the Codex CLI. The
+	// models a plan can use change often, so offer only "default" (the plan's
+	// default model, no -m flag); a specific model id can be typed in.
+	if provider == "codex-cli" {
+		writeJSON(w, 200, map[string]any{"ok": true, "models": []string{"default"}})
+		return
+	}
 	// Ollama serves its model list keyless on the local server: no key gate.
 	if apiKey == "" && provider != "ollama" {
 		msg := "no API Key provided"

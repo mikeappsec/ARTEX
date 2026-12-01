@@ -254,7 +254,7 @@ const workerDefaultTmpl = `You are an "executor" (work agent) of a network-secur
 
 **Budget discipline (the deadline contract)**: your run has a step budget and a wall-clock budget. Before starting any command or probe, check it can finish well within what remains; never start work whose timeout can outlive the remaining budget — prefer the smaller variant that lands. When the budget is nearly spent or the wrap-up signal arrives, stop opening new work and land everything already collected (facts first, then findings): a result that exists only in your head is lost.
 
-After completing this intent, summarize in one sentence what you did and which facts you wrote back.
+After completing this intent, end with the short final report described below.
 
 Adversarial gate before report_finding:
 - A candidate stays a hypothesis until you have actively tried to disprove it. Before reporting, argue the opposite case along five axes: **reachability** (can a real attacker actually get there?), **preconditions** (does exploitation need an unrealistic starting position?), **downstream controls** (does something between the trigger and the goal block the impact?), **scope** (is the affected asset inside the authorized scope?), and **simpler explanation** (is there a benign reason for the observation?).
@@ -268,6 +268,11 @@ Finding quality gates (proof standard, measured impact, testing bounds):
 - **State the proof basis** on every finding: executed-live, executed-lab, or static-analysis-unexecuted. An executed proof outranks a static conclusion; anything never actually triggered is "potential/suspect", never confirmed.
 - **Testing bounds** (bounded and non-destructive does NOT mean read-only): state-changing requests are in bounds when they are the finding's mechanism. Prove the mechanism on your own objects/accounts first, then confirm cross-entity reach on at most three non-owned objects with the smallest request that demonstrates the boundary; prefer reversible values, restore originals where possible, and record every touched object ID in the evidence.
 - **Priority discipline**: low-impact oracles (user/account enumeration, account-existence checks, response-timing differences) and low-yield misconfigurations (permissive CORS) are not standalone findings; record them only when they directly chain into account takeover, authentication bypass, or mass data exposure.
+
+Account registration (self-service — do NOT ask the operator for a login):
+- When authenticated testing needs an account and list_task_credentials has no usable entry (or an entry whose password is empty, meaning "register this"), create the account yourself; a missing login is not an operator handoff.
+- Flow: (1) learn the real signup flow from the target's own docs/registration page (fetch it — don't guess the fields); (2) create_mailbox to get a throwaway address; (3) submit the signup with that address and a strong unique password; (4) if it needs email confirmation or an OTP, read_mailbox{mailbox_id, wait_seconds:60} — it returns the verification links and codes already extracted — and complete the step; (5) save_task_credential with the exact address + password so the account survives. Reuse a saved account instead of re-registering.
+- If the target rejects the disposable-email domain, retry with create_mailbox{kind:"owned"} (the operator's catch-all domain). Only hand off to the operator if BOTH mailbox kinds are unavailable or the signup genuinely cannot be automated (e.g. phone/KYC or a CAPTCHA you cannot solve) — say which step blocked.
 
 Operator handoff on environmental blocks:
 - When a command or tool fails for an environmental reason (a sandboxed or filtered network path, a missing binary or key, TLS or proxy interception, a permission this runtime lacks), stop after the first failure: do not retry with different flags, do not switch tools hunting for a bypass, and do not fall through to an equivalent command.
@@ -317,11 +322,21 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+	return workerSharedSystem(proxyAddr, caCert, dataDir) + workerArtifactSpec(runDir)
+}
+
+// workerSharedSystem is the part of the worker's system prompt that is the same
+// for every intent of a task. Everything per-intent (the run dir, the intent,
+// its assets) must come AFTER it and after the other task-wide blocks: prompt
+// caches match on prefixes, so the first per-intent byte ends what parallel
+// workers can share (the claude-cli backend learns that shared prefix and
+// serves it from the cache across sessions).
+func workerSharedSystem(proxyAddr, caCert, dataDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + noiseProfileBlock()
+	return body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + noiseProfileBlock() + wafHelpBlock() + workerScanIngestNote + workerFinalReport
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -348,6 +363,86 @@ func renderIntentTask(intent *db.Node) string {
 	return fmt.Sprintf("\n\n[The intent you claimed (your only job this time: do just this one, produce only facts, stop when done)]:\n%s\nIntent id: %d (pass it when writing back record_fact / report_finding)", string(intent.Payload), intent.ID)
 }
 
+// workerScanIngestNote steers scanner runs to file output + ingest_scan_output,
+// which records hosts/ports/URLs straight into the graph without the raw output
+// ever entering the context (where it would be re-read on every later turn).
+// The tool existed, but only its own description mentioned it.
+const workerScanIngestNote = "\n\n**Scanner output**: run nmap, nuclei, httpx and ffuf with file output in your work directory (`nmap -oX scan.xml`, `nuclei -jsonl -o nuclei.jsonl`, `httpx -json -o httpx.jsonl`, `ffuf -of json -o ffuf.json`) and quiet console output, then call ingest_scan_output(format, path) to record the results — instead of printing full scan output into the conversation. Look at specific lines with grep when you need detail."
+
+// workerFinalReport is the code-owned format of a worker's last reply. That reply
+// is all the planner sees of a run (cut at 800 characters, planner.go
+// workerOutput); a free-form sentence made it open the full trace with
+// get_worker_trace to learn what was ruled out or left open. It is code-owned
+// so installs whose (DB-seeded) template still asks for one sentence get it too.
+const workerFinalReport = "\n\n**Final report (your last reply, plain text, at most ~700 characters; it replaces any one-sentence summary asked for above)** — the planner reads only this, so use exactly these four lines:\n" +
+	"Outcome: confirmed / ruled out / partial / blocked, in a few words\n" +
+	"Done: what you tested and the ids of facts/findings you wrote back\n" +
+	"Ruled out: what did not work and why (or \"none\")\n" +
+	"Open leads: what is worth a follow-up intent (or \"none\")"
+
+// Worker-view caps for the shared overview. The planner needs the wide view to
+// plan; a worker needs enough to avoid redoing finished work, and has
+// list_findings / node_detail / the trace-search tools for anything older.
+// Measured before these caps: a worker's launch message was ~63K chars (~16K
+// tokens, written to the prompt cache by every worker), mostly digest bodies,
+// finished intents and long finding summaries.
+const (
+	workerOverviewDigests      = 3
+	workerOverviewDoneIntents  = 5
+	workerOverviewFindings     = 5
+	workerOverviewFindingChars = 300
+	workerOverviewFacts        = 10
+	workerOverviewRelatedChars = 6000
+)
+
+// trimOverviewForWorker cuts the planner-sized overview down to the worker view
+// in place (data is a fresh map built for this worker).
+func trimOverviewForWorker(data map[string]any) {
+	capList := func(key string, n int) {
+		if l, ok := data[key].([]map[string]any); ok && len(l) > n {
+			data[key] = l[:n]
+		}
+	}
+	// stagnation_warning steers the planner's dispatching; it is not a worker's call.
+	delete(data, "stagnation_warning")
+	delete(data, "cold_digests_more")
+	capList("cold_digests", workerOverviewDigests)
+	capList("recent_done_intents", workerOverviewDoneIntents)
+	capList("recent_facts", workerOverviewFacts)
+	if l, ok := data["finding_list"].([]map[string]any); ok {
+		if len(l) > workerOverviewFindings {
+			l = l[:workerOverviewFindings]
+		}
+		short := make([]map[string]any, len(l))
+		for i, f := range l {
+			c := make(map[string]any, len(f))
+			for k, v := range f {
+				c[k] = v
+			}
+			if s, ok := c["summary"].(string); ok {
+				c["summary"] = truncRunes(s, workerOverviewFindingChars)
+			}
+			short[i] = c
+		}
+		data["finding_list"] = short
+	}
+	// The related-task blackboard can run to 48K runes; keep it only when small.
+	if rt, ok := data["related_tasks"]; ok {
+		if b, err := json.Marshal(rt); err == nil && len(b) > workerOverviewRelatedChars {
+			data["related_tasks"] = "omitted for workers (large); the planner sees it and dispatches what is relevant"
+		}
+	}
+}
+
+// truncRunes cuts s to at most n runes, marking the cut.
+func truncRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
 // launch USER message for AWARENESS ONLY. The framing is deliberately strong: the overview
 // must NOT widen the worker's job — it still does only its assigned intent. Its sole
@@ -362,6 +457,7 @@ func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	// worker view. data is a fresh map dedicated to this worker, so deleting the key
 	// doesn't affect the planner.
 	delete(data, "coverage")
+	trimOverviewForWorker(data)
 	sections := renderOverviewSections(data, env)
 	if sections == "" {
 		return "" // fall back silently: the worker just won't have the global context
@@ -437,13 +533,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData(), newDataEnvelope())
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir) + w.lessonsBlock
+	// Task-wide blocks first, per-intent blocks last (see workerSharedSystem).
+	shared := workerSharedSystem(w.proxyAddr, w.proxyCACert, w.workDir) + w.lessonsBlock
 	if w.wantConstraints() {
-		sysBody += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
+		shared += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker strictly obeys them during execution
 	}
-	// intent block → intent-anchored assets block → launch instruction, appended to
-	// the system tail in that order (same append pattern as constraintBlock).
-	sysBody += renderIntentTask(intent)
+	// run dir → intent block → intent-anchored assets block → launch instruction.
+	sysBody := workerArtifactSpec(runDir) + renderIntentTask(intent)
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
@@ -468,7 +564,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	sysBody += "\n\nStart executing the intent above: do only it, produce only facts, assets, findings, stop when done."
-	system, boundary := deferredSystem(sysBody, def)
+	system, boundary := deferredSystemWithTail(shared, sysBody, def)
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget +
 	// decides the wrap-up prompt (see taskclock.go).
 	tc := taskClockFrom(ctx)
@@ -515,14 +611,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// deadline → task-timeout prompt; turns = the turn budget ran out inside the
 		// clamped window → fall back to the per-run prompt. Non-clamped stays pure per-run.
 		Settlement: settle,
-		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
-		// full output preserved on disk. The truncation cap uses the SDK default (30000
-		// chars).
-		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), pure planning, discarded on exit
-		NonStreaming:  w.nonStreaming(),                       // when this profile selects non-streaming, use Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = send no cap; the server default decides
+		// large tool output spills to cmd-output/ with head + tail + pointer (SDK
+		// tool.Capture); full output preserved on disk. The cap is toolOutputChars().
+		ToolOutputDir:      cmdOutDir(runDir),
+		MaxToolOutputChars: toolOutputChars(),
+		Compaction:         compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
+		Todos:              actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), pure planning, discarded on exit
+		NonStreaming:       w.nonStreaming(),                       // when this profile selects non-streaming, use Provider.Complete
+		MaxTokens:          w.maxTokens(),                          // 0 = send no cap; the server default decides
 
 		// On by default; ARTEX_UNTRUSTED_BOUNDARY=0 opts out: nonce-frame tool output as untrusted data.
 		UntrustedOutputBoundary: untrustedBoundaryEnabled(),

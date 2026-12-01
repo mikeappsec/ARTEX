@@ -36,8 +36,12 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	// can't drop it.
 	PromptOverride = func(k string) (string, bool) { return "PLANNER {{.Goal}}", true }
 	got := plannerSystem("capture X", "/data", "/data")
-	if !strings.HasPrefix(got, "PLANNER capture X") {
+	if !strings.HasPrefix(got, "PLANNER "+plannerGoalPointer) {
 		t.Fatalf("plannerSystem body not honored: %q", got)
+	}
+	// The goal is stated once, at the end, so the body stays shared across tasks.
+	if !strings.HasSuffix(got, "Task goal: capture X") || strings.Count(got, "capture X") != 1 {
+		t.Fatalf("plannerSystem must state the goal once at the end: %q", got)
 	}
 	if !strings.Contains(got, "Intermediate artifact output rules") || !strings.Contains(got, "/data") {
 		t.Fatalf("plannerSystem missing code-owned artifact tail: %q", got)

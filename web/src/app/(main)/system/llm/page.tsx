@@ -56,10 +56,13 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
   anthropic: "Only selectable for the openai format. Anthropic's field name is fixed as max_tokens.",
   "openai-responses": "Only selectable for the openai format. The Responses API's field name is fixed as max_output_tokens.",
   ollama: "Only selectable for the openai format. Ollama's field name is fixed as max_tokens.",
+  "claude-cli": "Only selectable for the openai format. claude-cli sends no output-cap field.",
 };
 // LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
-// keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
-type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama";
+// keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1);
+// "claude-cli" is keyless too — it drives the Claude subscription through the local
+// Claude Code binary, so it takes neither a base URL nor an API key.
+type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "claude-cli";
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: "Not sent (default)" },
@@ -81,7 +84,7 @@ function cooldownText(secs: number) {
 // records (with polling off no new records appear, so "healthy" = no known failure).
 type Health = { label: string; cls: string; hint?: string };
 function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
-  if (!p.api_key_hint && p.format !== "ollama") {
+  if (!p.api_key_hint && p.format !== "ollama" && p.format !== "claude-cli") {
     return {
       label: "No Key configured",
       cls: "border-muted-foreground/40 text-muted-foreground",
@@ -349,7 +352,10 @@ function ProfileSheet({
     if (!open) return;
     setName(profile?.name ?? "");
     setFormat(
-      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "ollama"
+      profile?.format === "openai" ||
+        profile?.format === "openai-responses" ||
+        profile?.format === "ollama" ||
+        profile?.format === "claude-cli"
         ? profile.format
         : "anthropic",
     );
@@ -475,6 +481,8 @@ function ProfileSheet({
   let keyPlaceholder = "sk-…";
   if (format === "ollama") {
     keyPlaceholder = "optional — a local Ollama server runs keyless";
+  } else if (format === "claude-cli") {
+    keyPlaceholder = "not used — authenticates with your Claude subscription";
   } else if (keyHint) {
     keyPlaceholder = `Set (${keyHint}); leave empty to keep it`;
   }
@@ -523,10 +531,20 @@ function ProfileSheet({
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
                   <SelectItem value="ollama">Ollama (local, no key needed)</SelectItem>
+                  <SelectItem value="claude-cli">Claude subscription (Claude Code CLI)</SelectItem>
                 </SelectContent>
               </Select>
             </div>
           </div>
+
+          {format === "claude-cli" && (
+            <p className="text-muted-foreground text-xs">
+              Drives your Claude Pro/Max subscription through the local <code>claude</code> binary — no API key or base URL. The
+              binary must be signed in (run <code>claude</code> once) and on <code>PATH</code>, or set the server's{" "}
+              <code>CLAUDE_CLI_PATH</code> to its full path. Each call carries Claude Code's own prompt overhead and counts against
+              your subscription usage.
+            </p>
+          )}
 
           <div className="grid gap-2">
             <Label htmlFor="p-model">Model</Label>
@@ -634,7 +652,11 @@ function ProfileSheet({
 
           <div className="grid gap-2">
             <Label htmlFor="p-api-key">
-              {format === "ollama" ? "API Key (optional for Ollama)" : "API Key"}
+              {format === "ollama"
+                ? "API Key (optional for Ollama)"
+                : format === "claude-cli"
+                  ? "API Key (not used for the Claude subscription)"
+                  : "API Key"}
             </Label>
             <Input
               id="p-api-key"
