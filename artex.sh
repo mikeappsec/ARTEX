@@ -38,8 +38,9 @@ case "$cmd" in
   status|ps) $COMPOSE ps ;;
   logs)      $COMPOSE logs -f --tail=200 "${1:-artex}" ;;
   shell|sh)  $COMPOSE exec artex bash ;;
-  login)     # interactive one-time subscription OAuth; token lands in ./claude-creds
-             $COMPOSE exec -it artex claude ;;
+  login)     # headless subscription login: prints a URL to open on your Mac, you
+             # authorize and paste the code back; token lands in ./claude-creds
+             $COMPOSE exec -it artex claude setup-token ;;
   verify)    $COMPOSE exec artex claude -p 'say ok' ;;
   build)     $COMPOSE build ;;
   help|-h|--help|*)
