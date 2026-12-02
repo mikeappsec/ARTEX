@@ -97,18 +97,29 @@ Rules: never combine a tool block with other text; use only a tool name that was
 type claudeCLIProvider struct {
 	cfg    Config
 	binary string
+	// relay, when set, forwards each CLI call to a remote claude-relay that holds
+	// the subscription, instead of running a local `claude` binary. Used when this
+	// host cannot reach Anthropic itself (e.g. a firewalled laptop). See
+	// claude_relay.go; the binary field is then unused.
+	relay *claudeRelayClient
 }
 
-// newClaudeCLIProvider resolves the CLI binary and returns the provider. An
-// unresolvable binary is reported here so a misconfigured profile fails at
-// construction (like a missing key) rather than on the first model call.
+// newClaudeCLIProvider resolves the CLI binary (or a remote relay) and returns the
+// provider. An unresolvable binary is reported here so a misconfigured profile
+// fails at construction (like a missing key) rather than on the first model call.
 func newClaudeCLIProvider(cfg Config) (*claudeCLIProvider, error) {
+	if cfg.Model == "" {
+		cfg.Model = DefaultClaudeModel
+	}
+	// Relay mode: the `claude` binary lives on a remote host that holds the
+	// subscription; this machine needs no local binary (and typically has none,
+	// its network being the reason to relay). Every call is forwarded over HTTP.
+	if rc := newClaudeRelayClientFromEnv(); rc != nil {
+		return &claudeCLIProvider{cfg: cfg, relay: rc}, nil
+	}
 	bin, err := resolveClaudeBinary(cfg)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.Model == "" {
-		cfg.Model = DefaultClaudeModel
 	}
 	return &claudeCLIProvider{cfg: cfg, binary: bin}, nil
 }
@@ -288,19 +299,62 @@ func baseArgs(run cliRun) []string {
 // empty directory. A session's directory must be stable, because Claude Code
 // stores (and resumes) sessions per working directory.
 func (p *claudeCLIProvider) runCLI(ctx context.Context, run cliRun, extra []string, dir, system, prompt string) (string, llm.Usage, error) {
+	// Run the binary (locally, or on the remote relay that holds the subscription)
+	// and get its raw stream-json stdout, stderr, and process error. The parse
+	// path below is identical for both.
+	var (
+		stdout    []byte
+		stderrStr string
+		runErr    error
+	)
+	if p.relay != nil {
+		stdout, stderrStr, runErr = p.relay.exec(ctx, run, extra, dir, system, prompt)
+	} else {
+		stdout, stderrStr, runErr = p.execLocal(ctx, run, extra, dir, system, prompt)
+	}
+	// Parse stdout even when the CLI exited non-zero: a subscription that hit its
+	// usage limit reports it as stream-json frames (a rejected rate_limit_event /
+	// an is_error result) and may exit non-zero, and that signal must not be lost
+	// behind a generic "run failed".
+	text, usage, perr := parseCLIStream(stdout)
+	if perr != nil && isUsageLimitErr(perr) {
+		return "", usage, perr
+	}
+	if runErr != nil {
+		msg := strings.TrimSpace(stderrStr)
+		if msg == "" {
+			msg = runErr.Error()
+		}
+		if looksLikeUsageLimit(msg) {
+			return "", usage, usageLimitError("claude-cli", 0, msg)
+		}
+		// Keep whatever usage the CLI reported: a failed call can still have
+		// consumed tokens, and dropping them hides that spend from the ledger.
+		return "", usage, fmt.Errorf("claude-cli: run failed: %s", clipBody(msg))
+	}
+	return text, usage, perr
+}
+
+// execLocal runs the `claude` binary once (baseArgs + the extra session flags),
+// with system written to a file in dir and prompt sent as one stream-json user
+// message. dir=="" means a throwaway working directory, created and removed here;
+// a session's dir must be stable because Claude Code stores (and resumes) sessions
+// per working directory. It returns the raw stdout/stderr and the process error
+// for runCLI to parse. The relay server (claude_relay.go) calls this too.
+func (p *claudeCLIProvider) execLocal(ctx context.Context, run cliRun, extra []string, dir, system, prompt string) ([]byte, string, error) {
 	// An empty, ARTEX-owned working directory means Claude Code's walk-up
 	// discovery of a project CLAUDE.md or .mcp.json finds nothing.
 	if dir == "" {
 		d, err := os.MkdirTemp("", "artex-cli-")
 		if err != nil {
-			return "", llm.Usage{}, fmt.Errorf("claude-cli: temp dir: %w", err)
+			return nil, "", fmt.Errorf("claude-cli: temp dir: %w", err)
 		}
 		dir = d
 		defer os.RemoveAll(d)
 	}
 	sysFile := filepath.Join(dir, "artex-system.md")
 	if err := os.WriteFile(sysFile, []byte(system), 0o600); err != nil {
-		return "", llm.Usage{}, fmt.Errorf("claude-cli: write system prompt: %w", err)
+		return nil, "", fmt.Errorf("claude-cli: write system prompt: %w", err)
 	}
 	args := append(baseArgs(run), "--system-prompt-file", sysFile)
 	cmd := exec.CommandContext(ctx, p.binary, append(args, extra...)...)
@@ -321,7 +375,7 @@ func (p *claudeCLIProvider) runCLI(ctx context.Context, run cliRun, extra []stri
 		"message": map[string]any{"role": "user", "content": prompt},
 	})
 	if err != nil {
-		return "", llm.Usage{}, fmt.Errorf("claude-cli: encode input: %w", err)
+		return nil, "", fmt.Errorf("claude-cli: encode input: %w", err)
 	}
 	cmd.Stdin = bytes.NewReader(append(line, '\n'))
 
@@ -329,27 +383,7 @@ func (p *claudeCLIProvider) runCLI(ctx context.Context, run cliRun, extra []stri
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
-	// Parse stdout even when the CLI exited non-zero: a subscription that hit its
-	// usage limit reports it as stream-json frames (a rejected rate_limit_event /
-	// an is_error result) and may exit non-zero, and that signal must not be lost
-	// behind a generic "run failed".
-	text, usage, perr := parseCLIStream(stdout.Bytes())
-	if perr != nil && isUsageLimitErr(perr) {
-		return "", usage, perr
-	}
-	if runErr != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = runErr.Error()
-		}
-		if looksLikeUsageLimit(msg) {
-			return "", usage, usageLimitError("claude-cli", 0, msg)
-		}
-		// Keep whatever usage the CLI reported: a failed call can still have
-		// consumed tokens, and dropping them hides that spend from the ledger.
-		return "", usage, fmt.Errorf("claude-cli: run failed: %s", clipBody(msg))
-	}
-	return text, usage, perr
+	return stdout.Bytes(), stderr.String(), runErr
 }
 
 // parseCLIStream reads the CLI's stream-json output: it concatenates the text of

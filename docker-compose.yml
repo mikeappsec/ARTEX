@@ -57,6 +57,11 @@ services:
       # data/ so live Claude Code sessions (and their prompt cache) survive a
       # container rebuild, not just a restart.
       ARTEX_CLAUDE_SESSIONS_DIR: ${ARTEX_CLAUDE_SESSIONS_DIR:-/app/data/claude-sessions}
+      # Relay mode: when set, the claude-cli provider forwards every call to a
+      # remote claude-relay that holds the subscription, instead of running a local
+      # `claude`. For a host whose network blocks Anthropic. See RUNNING.md.
+      ARTEX_CLAUDE_RELAY_URL: ${ARTEX_CLAUDE_RELAY_URL:-}
+      ARTEX_CLAUDE_RELAY_TOKEN: ${ARTEX_CLAUDE_RELAY_TOKEN:-}
     ports:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
       - "127.0.0.1:8788:8788"
@@ -75,6 +80,49 @@ services:
       # host's Claude Code config dir (Windows: C:/Users/<you>/.claude). SECURITY:
       # the agents' Bash runs as root in this container and can therefore read this
       # token — acceptable for a local single-operator box; see README.
+      - ${CLAUDE_CREDS_DIR:-~/.claude}:/root/.claude
+    restart: unless-stopped
+
+  # Optional: expose THIS host's Claude subscription to a REMOTE ARTEX whose own
+  # network cannot reach Anthropic (e.g. a firewalled laptop). Start it only on the
+  # machine that holds the subscription — it is off by default (profile "relay"):
+  #     docker compose --profile relay up -d --build claude-relay
+  # then put a tunnel in front of the published port and point the remote at it:
+  #     ngrok http 8799
+  #     # on the remote, in .env: ARTEX_CLAUDE_RELAY_URL=https://<id>.ngrok-free.app
+  #     #                         ARTEX_CLAUDE_RELAY_TOKEN=<same as CLAUDE_RELAY_TOKEN>
+  # The bearer token is the ONLY gate and a holder spends your subscription, so make
+  # CLAUDE_RELAY_TOKEN long and random (`openssl rand -hex 32`). See RUNNING.md.
+  claude-relay:
+    profiles: ["relay"]
+    build:
+      context: .
+      args:
+        ARTEX_VERSION: ${ARTEX_VERSION:-dev}
+    image: artex:local
+    entrypoint: ["/app/claude-relay"]
+    environment:
+      # Home for the containerized `claude` CLI; reads the OAuth token from the
+      # bind-mounted /root/.claude below.
+      HOME: /root
+      # Listen on all interfaces INSIDE the container so the host port mapping
+      # works; the mapping itself (below) keeps it bound to 127.0.0.1 on the host.
+      CLAUDE_RELAY_ADDR: 0.0.0.0:8799
+      # Empty-default (not `:?`) so a plain `docker compose up` of the other
+      # services never requires it — compose interpolates every service before it
+      # filters profiles. The relay binary itself refuses to start without it.
+      CLAUDE_RELAY_TOKEN: ${CLAUDE_RELAY_TOKEN:-}
+      # Per-session working dirs under data/ so Claude Code sessions (and their
+      # prompt cache) survive a relay restart.
+      CLAUDE_RELAY_WORKDIR: /app/data/claude-relay
+    ports:
+      - "127.0.0.1:8799:8799"
+    volumes:
+      - ./data:/app/data
+      # Same subscription OAuth credentials the artex service uses (read-write so
+      # the CLI can refresh its token). SECURITY: a token holder can spend this
+      # subscription — gate it with CLAUDE_RELAY_TOKEN and a tunnel, never expose
+      # 8799 to the LAN/internet directly.
       - ${CLAUDE_CREDS_DIR:-~/.claude}:/root/.claude
     restart: unless-stopped
 

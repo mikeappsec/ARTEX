@@ -47,6 +47,12 @@ RUN ARTEX_SKIP_FRONTEND=1 \
     ARTEX_OUTPUT=/out/artex \
     ARTEX_BUILD_VERSION="${ARTEX_VERSION}" \
     bash ./build.sh --target "${TARGETOS:-linux}/${TARGETARCH:-amd64}"
+# Second binary from the same source tree: the claude-cli subscription relay
+# (cmd/claude-relay), used by the optional `claude-relay` compose service so a
+# remote ARTEX can drive THIS host's Claude subscription. CGO-free, cross-compiled
+# like the main binary.
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" \
+    go build -trimpath -o /out/claude-relay ./cmd/claude-relay
 
 # ------------------------------------------------------- third-party tools ---
 # Web-recon toolbox (drost-community take 1, #100): pinned release binaries, staged
@@ -207,13 +213,16 @@ ARG CLAUDE_CODE_VERSION=2.1.329
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
     && claude --version
 WORKDIR /app
-# Binary compiled from source in the build stage above.
+# Binaries compiled from source in the build stage above. claude-relay is only the
+# entrypoint of the optional `claude-relay` compose service; the default `artex`
+# service never runs it.
 COPY --from=build /out/artex /app/artex
+COPY --from=build /out/claude-relay /app/claude-relay
 # Daemon startup script: relaunches the process after a crash and forwards SIGTERM
 # to artex — docker stop only signals PID 1; without forwarding, artex never receives it,
 # cannot shut down gracefully, and is hard-killed by SIGKILL after 10 seconds.
 COPY start.sh /app/start.sh
-RUN chmod +x /app/artex /app/start.sh && mkdir -p /app/keys
+RUN chmod +x /app/artex /app/claude-relay /app/start.sh && mkdir -p /app/keys
 COPY skills/ /app/skills/
 # persistence points: data/ (SQLite, task files) and keys/ (jwt.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]

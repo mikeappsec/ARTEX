@@ -109,6 +109,73 @@ code, Google SSO, or password. Keep `ANTHROPIC_API_KEY` empty so the subscriptio
 
 ---
 
+## Relaying the Claude subscription to another machine
+
+Use this when the machine running ARTEX **cannot reach Anthropic** — a corporate
+firewall, say — so the containerized `claude` can't even log in. You run a small
+relay on a machine that *does* hold the subscription and can reach Anthropic
+(your home box), expose it through a tunnel, and point the firewalled ARTEX at it.
+
+```
+  firewalled host                         home host (has the subscription)
+  ┌────────────────────┐   HTTPS +Bearer  ┌──────────────┐   OAuth   ┌──────────┐
+  │ ARTEX (claude-cli) │ ───────────────▶ │ claude-relay │ ────────▶ │ Anthropic│
+  │ ARTEX_CLAUDE_RELAY*│      (ngrok)     │  runs claude │           └──────────┘
+  └────────────────────┘                  └──────────────┘
+```
+
+Only ARTEX's prompts cross the wire; the subscription's OAuth token never leaves
+the home host. All session/prompt-cache bookkeeping stays on the ARTEX side, so
+caching still works. The relay rebuilds the CLI arguments itself, so a caller can
+drive only the bare model — it cannot turn on tools or filesystem access.
+
+**1. On the home host** (where `claude` is logged in — do the normal subscription
+login above first), pick a long random token and start the relay (it's off by
+default, under the `relay` compose profile):
+
+```bash
+# .env:  CLAUDE_RELAY_TOKEN=$(openssl rand -hex 32)
+docker compose --profile relay up -d --build claude-relay
+docker compose logs -f claude-relay          # "listening on 0.0.0.0:8799"
+```
+
+**2. Put a tunnel in front of it.** ngrok is quickest:
+
+```bash
+ngrok http 8799                              # → https://<id>.ngrok-free.app
+```
+
+> **Privacy note:** ngrok terminates TLS at its edge, so your prompts (which carry
+> target data) are briefly in clear there. Fine for labs; for a real engagement
+> prefer a tunnel on infrastructure you control — `cloudflared tunnel`, or an SSH
+> reverse tunnel to a VPS: `ssh -R 8799:127.0.0.1:8799 user@vps` and point the URL
+> at the VPS. The bearer token is the only gate either way, so keep it secret.
+
+**3. On the firewalled host**, set the tunnel URL and the **same** token in `.env`,
+keep the active LLM profile = `claude-cli`, and (re)start:
+
+```ini
+ARTEX_CLAUDE_RELAY_URL=https://<id>.ngrok-free.app
+ARTEX_CLAUDE_RELAY_TOKEN=<same value as CLAUDE_RELAY_TOKEN>
+```
+
+```bash
+docker compose up -d
+```
+
+That host needs **no** `claude` login and no Anthropic access of its own — every
+model call is forwarded to the relay. Verify end to end:
+
+```bash
+curl -s https://<id>.ngrok-free.app/healthz            # → ok
+# then run any task in the UI; the relay logs one line per call.
+```
+
+If a call returns a usage-limit error, that's the home subscription's cap — it
+surfaces through the relay unchanged.
+
+---
+
 ## Everyday commands
 
 | Task | macOS | Windows | Portable |
