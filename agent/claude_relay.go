@@ -264,9 +264,21 @@ func ServeClaudeRelay(ctx context.Context, addr, token string) error {
 	wantAuth := []byte("Bearer " + token)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	// Liveness: answer on /healthz, /healthz/ and the bare root, so a probe with a
+	// trailing slash (browsers and many uptime checkers add one) still gets 200
+	// instead of the exact-match 404 Go's router would otherwise return.
+	health := func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok\n")
+	}
+	mux.HandleFunc("/healthz", health)
+	mux.HandleFunc("/healthz/", health)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			health(w, r)
+			return
+		}
+		http.NotFound(w, r)
 	})
 	mux.HandleFunc("/cli", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
